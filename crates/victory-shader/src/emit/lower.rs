@@ -2721,6 +2721,30 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
+                // A read that joins paths adding indices to tables in the code
+                // (`resource`'s code join) has offset 0 and its whole byte in the
+                // computed term: taken as it stood, the table began at the code's
+                // first byte and held all the code (4,600-5,300 dwords in 34
+                // programs), which NVIDIA's compiler keeps once per thread (1.3-2.5 GB
+                // of the card's memory, victory-linux-nvidia 500b13a). The tables
+                // follow the instructions, so such a read counts from the end of the
+                // decoded instructions (as before when nothing follows them). Other
+                // reads keep their offsets.
+                let code_len = self.x.native.code.len();
+                let instructions_end = self
+                    .x
+                    .p
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .map(|i| i.machine.offset + 4 * i.machine.words.len())
+                    .max()
+                    .unwrap_or(0);
+                let join_start = if instructions_end < code_len {
+                    (instructions_end as u32 + 3) & !3
+                } else {
+                    0
+                };
                 let first = self
                     .x
                     .res
@@ -2734,7 +2758,13 @@ impl<'a> Lower<'a> {
                         })
                     }))
                     .filter(|a| a.param == CODE)
-                    .map(|a| a.offset & !3)
+                    .map(|a| {
+                        if a.dynamic.is_some() && a.offset == 0 {
+                            join_start
+                        } else {
+                            a.offset & !3
+                        }
+                    })
                     .min()
                     .ok_or("a code table")?;
                 let code = &self.x.native.code;
@@ -2755,6 +2785,11 @@ impl<'a> Lower<'a> {
                 let arr = self.s.m.array(words.len() as u32, self.s.t.i32);
                 let init = self.s.m.aggregate(arr, &elems);
                 let g = self.s.m.constant_global("code", init);
+                // `VICTORY_CODE_TABLES=1`: each program's table in the code, by size (a
+                // census: the host's compiler keeps a large one once per thread)
+                if crate::envs::var_os("VICTORY_CODE_TABLES").is_some() {
+                    eprintln!("CODE-TABLE {} dwords from byte {} of {}", words.len(), first, code.len());
+                }
                 let t = (g, first, words.len() as u32);
                 self.code_table = Some(t);
                 t
