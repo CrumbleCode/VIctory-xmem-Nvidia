@@ -21,10 +21,16 @@ def times(folder):
 def summary(folder):
     start, end = times(folder)
     text = re.sub(r"\x1b\[[0-9;]*m", "", open(f"{folder}/play.log", errors="replace").read())
-    fps = []
-    for m in re.finditer(r"T(\d\d:\d\d:\d\d)\.\d+Z\s+INFO stats: frame fps=([\d.]+)", text):
+    fps, copies = [], []
+    for m in re.finditer(r"T(\d\d:\d\d:\d\d)\.\d+Z\s+INFO stats: frame fps=([\d.]+).*?copy_ms=([\d.]+)", text):
         if start <= m.group(1) <= end:
             fps.append(float(m.group(2)))
+            copies.append(float(m.group(3)))
+    # the other build's frame line: "N fps, M ms/frame (P preparing: copies C ms ...; ... B copying back ...)"
+    for m in re.finditer(r"T(\d\d:\d\d:\d\d)\.\d+Z\s+INFO \S+: ([\d.]+) fps, [\d.]+ ms/frame \([\d.]+ preparing: copies ([\d.]+) ms.*?; ([\d.]+) copying back", text):
+        if start <= m.group(1) <= end:
+            fps.append(float(m.group(2)))
+            copies.append(float(m.group(3)) + float(m.group(4)))
     late, waited, submits, now = [], 0, 0, None
     prev = None
     for line in text.splitlines():
@@ -55,6 +61,8 @@ def summary(folder):
     for m in re.finditer(r"T(\d\d:\d\d:\d\d)\.\d+Z\s+INFO stats: frame fps=[\d.]+ frame_ms=([\d.]+)", text):
         if start <= m.group(1) <= end:
             frame_ms.append(float(m.group(2)))
+    if copies:
+        mem += f"; copies to and from the card {mean(copies):.1f} ms a frame"
     if busy and frame_ms:
         mem += f"; card busy {mean(busy):.0f}% of {mean(frame_ms):.1f} ms frames = {mean(busy) * mean(frame_ms) / 100:.1f} ms a frame"
     if not fps:

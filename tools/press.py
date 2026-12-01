@@ -41,14 +41,16 @@ x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
 xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
 
 
-def find(display, root, title):
-    """The first window under `root` whose name is `title`, depth first."""
+def find(display, root, title, contains=False):
+    """The first window under `root` whose name is `title` (with `contains`:
+    holds it, as a word among ` | `-separated parts), depth first."""
     stack = [root]
     while stack:
         w = stack.pop()
         name = ctypes.c_char_p()
         if x11.XFetchName(display, w, ctypes.byref(name)) and name.value:
-            found = name.value.decode(errors="replace") == title
+            text = name.value.decode(errors="replace")
+            found = text == title or contains and title in [p.split(" ")[0] for p in text.split(" | ")]
             x11.XFree(name)
             if found:
                 return w
@@ -103,6 +105,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--window", default="VIctory")
     p.add_argument("--wait", type=float, default=0)
+    p.add_argument("--contains", action="store_true", help="a window whose title holds --window as a part ('Area | VIctory 30 fps')")
     p.add_argument("--log", help="the game's log: press when its menu has stayed open --settle seconds")
     p.add_argument("--settle", type=float, default=3)
     p.add_argument("keys", nargs="+")
@@ -119,7 +122,7 @@ def press(a):
         sys.exit("no X display")
     root = x11.XDefaultRootWindow(display)
     end = time.monotonic() + a.wait
-    while (w := find(display, root, a.window)) is None:
+    while (w := find(display, root, a.window, a.contains)) is None:
         if time.monotonic() >= end:
             sys.exit(f"no window named {a.window!r}")
         time.sleep(0.5)

@@ -23,8 +23,11 @@ steps=$out/steps.txt
 say() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$steps"; }
 
 game() { ps -eo args | grep -q '[r]elease/victory.exe run\|[d]iag/victory.exe run'; }
-window() { wmctrl -l | awk '$4=="VIctory" && NF==4 {print $1; exit}'; }
-stats() { sed 's/\x1b\[[0-9;]*m//g' "$log" | grep "stats: frame" | tail -1; }
+window() { wmctrl -l | awk '($4=="VIctory" && NF==4) || / \| VIctory [0-9.]+ fps/ {print $1; exit}'; }
+stats() {
+  sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -E "stats: frame|[0-9.]+ fps, [0-9.]+ ms/frame" | tail -1 |
+    sed -E 's/.* ([0-9.]+) fps, ([0-9.]+) ms\/frame.*GPU wait.*, ([0-9]+) draws\/frame.*/fps=\1 frame_ms=\2 draws=\3 gpu_wait_ms=0/'
+}
 shot() {
   local id x y w h sw sh prev
   id=$(window); [ -z "$id" ] && return
@@ -45,7 +48,7 @@ memory() {
   rss=$(awk '/^VmRSS/{print int($2/1024)}' "/proc/$pid/status" 2>/dev/null)
   echo " vram_mb=$vram rss_mb=$rss"
 }
-press() { say "keys $*"; python3 "$root/tools/press.py" "$@" || say "keys not pressed"; }
+press() { say "keys $*"; python3 "$root/tools/press.py" ${PLAY_CMD:+--contains} "$@" || say "keys not pressed"; }
 wait_for() { # seconds, then the condition
   local until=$(( $(date +%s) + $1 )); shift
   while ! "$@"; do (( $(date +%s) > until )) && return 1; game || return 1; sleep 3; done
@@ -75,15 +78,28 @@ if [ -n "$used" ] && [ "$used" -gt 2048 ]; then
   say "not started: $used MB of the card in use before the start (a run before this one did not let go of it; restart the machine)"
   exit 1
 fi
-(AUTO_ENTER=1 nohup "$root/run.sh" play "$@" >/dev/null 2>&1 &)
-sleep 8
-log=$(ls -t "$HOME/.local/share/victory-xmem/run"/play-*.log | head -1)
+# PLAY_CMD and LOG_DIR: another launcher, for comparison runs (its log the
+# newest file in LOG_DIR); the account picker's key is pressed here then.
+if [ -n "${PLAY_CMD:-}" ]; then
+  before=$(ls -t "$LOG_DIR"/play-*.log 2>/dev/null | head -1)
+  (nohup "$PLAY_CMD" play "$@" >/dev/null 2>&1 9>&- &)
+  for _ in $(seq 60); do
+    log=$(ls -t "$LOG_DIR"/play-*.log 2>/dev/null | head -1)
+    [ -n "$log" ] && [ "$log" != "$before" ] && game && break
+    sleep 2
+  done
+  (for _ in $(seq 30); do sleep 10; in_world && break; python3 "$root/tools/press.py" --contains Return >/dev/null 2>&1; done 9>&- &)
+else
+  (AUTO_ENTER=1 nohup "$root/run.sh" play "$@" >/dev/null 2>&1 9>&- &)
+  sleep 8
+  log=$(ls -t "$HOME/.local/share/victory-xmem/run"/play-*.log | head -1)
+fi
 say "log $log; settings: $*; available at start $(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo) MB"
 
 wait_for 5400 in_world || { say "no world"; exit 1; }
 say "world"
 wait_for 600 smooth; pause 20
-wait_for 300 menu_closed || say "the title's overlay did not close"
+if [ -n "${PLAY_CMD:-}" ]; then pause 60; else wait_for 300 menu_closed || say "the title's overlay did not close"; fi
 shot 01-window
 # The window scene waits for the player: stepping back starts the dormitory
 # cutscene, which walks the player character to the cell corridor (~3.5 minutes).
