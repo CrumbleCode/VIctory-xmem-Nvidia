@@ -11,16 +11,19 @@ No game files in here. Bring your own dump.
 ## How it gets past the memory wall
 
 The console has one memory; a PC has two, with PCIe in between. Almost every
-other build keeps a copy for the card and keeps both in step on the processor
-every frame, which holds them at 12-18 fps whatever the card. xmem removes
-that copy on AMD by patching the open Mesa driver.
+other build keeps a copy of title memory for the card and keeps both in step
+on the processor every frame. xmem removes that copy on AMD by patching the
+open Mesa driver.
 
 NVIDIA's Vulkan driver cannot be patched, but its kernel side is open and
 Linux's memory tools work with it. With NVIDIA's open kernel modules the
 driver's memory (RAM, and the card's own through resizable BAR) is exported as
 a Linux dma-buf; a Vulkan layer (`nvidia/um-layer/`) maps it at the title's
 addresses with `mremap` and binds the same pages into the card's view through
-sparse buffers. Copying title memory then costs 1-2 ms a frame. Windows has no
+sparse buffers. Title memory is then not copied at all; what is still copied
+each frame (the rest, beside it) takes the processor 1-2 ms (`copy_ms` in the
+play log). xmem has no path without this: it does not start without the
+layer. Windows has no
 public way to put driver memory at an address of the title's choosing, which
 is why this is Linux only. Details and measurements:
 [nvidia/README.md](nvidia/README.md).
@@ -29,8 +32,15 @@ is why this is Linux only. Details and measurements:
 
 About 14-17 fps at 2560x1440 (Series X profile, ray tracing on), steady for
 hours, on the one machine tested: Ryzen 7 5800X, 32 GB, RTX 4070 12 GB,
-Ubuntu 24.04, NVIDIA 615.71.09 with the open kernel modules. The processor is
-the limit now.
+Ubuntu 24.04, NVIDIA 615.71.09 with the open kernel modules. Not in that:
+the decal heaps' defragmentation, left out on NVIDIA (15-21 ms of the card a
+frame); one compute program that still needs waves of 64 lanes; and four
+ray-traced sun shadow pipelines that NVIDIA's compiler takes over 45 s for.
+In the prologue the card is the limit there, not the processor: it has work
+queued 84-96 % of every frame, and no thread of ours or the title's takes a
+whole core (the submitting thread 9-15 ms of a 55-77 ms frame). The title's
+ray-traced light costs some 10 ms a frame (13.6-15.1 frames a second with
+it, 16.1-18.5 without: `VICTORY_BVH_BUILDER=0`).
 
 ## Needs
 

@@ -87,9 +87,11 @@ wait_for 300 menu_closed || say "the title's overlay did not close"
 shot 01-window
 # The window scene waits for the player: stepping back starts the dormitory
 # cutscene, which walks the player character to the cell corridor (~3.5 minutes).
+python3 "$root/tools/threads.py" > "$out/threads-start.txt" 2>/dev/null
 press down:s sleep:3 up:s
 for n in 02 03 04 05 06 07 08; do pause 30; shot "$n-cutscene"; done
 
+python3 "$root/tools/threads.py" > "$out/threads-end.txt" 2>/dev/null
 say "end"
 say "texture 'no room' lines in the log: $(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -c 'no room')"
 id=$(window); [ -n "$id" ] && wmctrl -i -c "$id"

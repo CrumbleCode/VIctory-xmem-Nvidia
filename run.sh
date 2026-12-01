@@ -43,6 +43,13 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# VICTORY_UM_LAYER_DISABLE=1: without NVIDIA's layer (unified memory then
+# falls back to copies). The layer is named in VK_INSTANCE_LAYERS, and the
+# loader keeps a layer named there whatever its disable_environment says.
+if [ "${VICTORY_UM_LAYER_DISABLE:-0}" = 1 ] && [ -n "${VK_INSTANCE_LAYERS:-}" ]; then
+  VK_INSTANCE_LAYERS=$(echo "$VK_INSTANCE_LAYERS" | tr ':' '\n' | grep -v '^VK_LAYER_VICTORY_unified_memory$' | paste -sd:)
+  if [ -n "$VK_INSTANCE_LAYERS" ]; then export VK_INSTANCE_LAYERS; else unset VK_INSTANCE_LAYERS; fi
+fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
