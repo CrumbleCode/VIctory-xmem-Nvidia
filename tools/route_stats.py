@@ -39,12 +39,18 @@ def summary(folder):
                 submits += s - prev[1]
                 late.append(float(m.group(3)))
             prev = (w, s)
+    steps = open(f"{folder}/steps.txt").read()
+    vram = [int(v) for v in re.findall(r"vram_mb=(\d+)", steps)]
+    rss = [int(v) for v in re.findall(r"rss_mb=(\d+)", steps)]
+    mem = f"; card memory in use {min(vram)}-{max(vram)} MB, resident {min(rss)}-{max(rss)} MB" if vram and rss else ""
+    room = re.search(r"'no room' lines in the log: (\d+)", steps)
+    mem += f"; 'no room' lines {room.group(1)}" if room else ""
     if not fps:
         return f"{folder}: no frame lines between {start} and {end}"
     return (f"{folder}: {start}-{end}, fps mean {mean(fps):.1f}, worst {min(fps):.1f}, "
             f"below 8: {sum(f < 8 for f in fps)} of {len(fps)}; binds done at most {max(late, default=0):.0f} ms after sending "
             f"(median of the 10 s maxima {sorted(late)[len(late) // 2] if late else 0:.0f}); "
-            f"submissions that waited for binds {waited} of {submits}")
+            f"submissions that waited for binds {waited} of {submits}{mem}")
 
 
 for folder in sys.argv[1:]:

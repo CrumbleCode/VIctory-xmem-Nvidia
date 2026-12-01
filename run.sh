@@ -46,6 +46,13 @@ for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
+# One game (or warm) at a time: two hold the card's memory and its processor
+# window (BAR1) together, and on NVIDIA that ran the driver out of mapping
+# space and hung the whole machine.
+if pgrep -f 'victory\.exe (run|warm)' >/dev/null; then
+  echo "not started: VIctory is running already ($(pgrep -f 'victory\.exe (run|warm)' | head -3 | tr '\n' ' '))"
+  exit 1
+fi
 avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
 kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
 avail=$((avail+${kept:-0}))
