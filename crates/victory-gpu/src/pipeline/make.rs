@@ -447,6 +447,14 @@ pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_some() || p.graphics.is_some() || p.shaders.is_empty() {
         return None;
     }
+    // Not for one whose latest making took a second or more: it is not made
+    // within the frame's budget, and every frame stood that budget for it.
+    // Runs where a few of NVIDIA's ~600 slow compute pipelines were not made
+    // before the world waited 8,000 times in four minutes and ran at 7 frames
+    // a second; those where they were made ran at 15-18.
+    if super::library::slow_now(p.key()) {
+        return None;
+    }
     // The most a frame's dispatches wait for pipelines being made:
     // `VICTORY_DISPATCH_WAIT_MS`, or 8 s (NVIDIA: 100 ms). NVIDIA's compiler
     // takes seconds over hundreds of compute pipelines every run, and with
@@ -604,7 +612,13 @@ const MAKING: u8 = 3;
 /// programs that take tens of seconds each: all 16 workers were in them
 /// through the whole of the title's loading, 97 pipelines made in 20 s, and
 /// the first minute and a half of the world ran at 0.5 to 1.6 s a frame,
-/// dropping up to 2,900 draws a frame (run shaders-1).
+/// dropping up to 2,900 draws a frame (run shaders-1). That was with the
+/// workers at the title's own priority (Wine gives Linux threads at
+/// `THREAD_PRIORITY_LOWEST` nice 0); at idle (nice 19) they take what the
+/// title leaves, and every worker but the quick ones ([`QUICK_WORKERS`]) may
+/// make them: with four, NVIDIA's ~600 compute pipelines made again in every
+/// process were not half done four minutes into the world, and the frames
+/// that needed the light's passes were near black meanwhile.
 const SLOW_LIMIT: usize = 4;
 
 struct Ahead {
@@ -800,7 +814,7 @@ fn next(screens_only: bool) -> Arc<Pending> {
         .saturating_sub(QUICK_WORKERS)
         .max(1);
     loop {
-        if let Some(p) = queue.pop(screens_only, SLOW_LIMIT, requested_slow_limit) {
+        if let Some(p) = queue.pop(screens_only, SLOW_LIMIT.max(requested_slow_limit), requested_slow_limit) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -853,12 +867,17 @@ fn spawn_worker(screens_only: bool) -> bool {
             WORKER_SLOT.set(slot);
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself.
+            // Idle, not lowest: Wine gives Linux threads at lowest the
+            // title's own nice 0 and those at idle nice 19. At nice 0 the
+            // ~600 compute pipelines NVIDIA compiles again in every process
+            // held 7 cores against the title's threads for minutes, and some
+            // runs stayed at 7 frames a second instead of 15 throughout.
             let lowest = !screens_only;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
                 let priority = if lowest {
-                    THREAD_PRIORITY_LOWEST
+                    THREAD_PRIORITY_IDLE
                 } else {
                     THREAD_PRIORITY_BELOW_NORMAL
                 };
