@@ -9962,8 +9962,14 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let off = self.s.m.i32(4 * first);
-            let a = self.s.m.bin(c, Bin::Add, addr, off);
-            let a = self.at(h, a, 4 * n);
+            let start = self.s.m.bin(c, Bin::Add, addr, off);
+            // The console checks each dword against the record's size: a
+            // load that runs past its end still reads the dwords before
+            // the end (a whole-load clamp read them all as 0 and tore the
+            // faces, lobomfz/VIctory-xmem#18). The first dword places the
+            // load; the later ones read 0 when out of the record.
+            let a = self.at(h, start, 4);
+            let len = self.based.get(&h).and_then(|&(_, len)| len);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -9975,7 +9981,15 @@ impl<'a> Lower<'a> {
             );
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);
-                out.push(self.as_int(x));
+                let mut x = self.as_int(x);
+                if let (Some(len), true) = (len, k > 0) {
+                    let reach = self.s.m.i32(4 * k + 3);
+                    let end = self.s.m.bin(c, Bin::Add, start, reach);
+                    let inside = self.s.m.cmp(c, pred::IULT, end, len);
+                    let zero = self.s.m.i32(0);
+                    x = self.s.m.select(c, inside, x, zero);
+                }
+                out.push(x);
             }
         }
         out
