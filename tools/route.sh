@@ -8,6 +8,8 @@
 #
 #   tools/route.sh [VAR=value...]      (settings as for run.sh play)
 #
+# ROUTE=open: from a save in the open world instead (VICTORY_DATA_DIR=<a
+# data folder holding it>): four minutes standing, no keys.
 # OUT=<folder> keeps the screenshots and the step log (default
 # local/route/<time>). The game is closed through its window at the end
 # (so the driver keeps its caches), and killed if it does not go.
@@ -98,6 +100,16 @@ say "log $log; settings: $*; available at start $(awk '/MemAvailable/{print int(
 
 wait_for 5400 in_world || { say "no world"; exit 1; }
 say "world"
+if [ "${ROUTE:-prologue}" = open ]; then
+  # From a save in the open world: standing, no keys, the world streaming
+  # around (traffic, people) for four minutes, the same for every build.
+  pause 90
+  shot 01-open
+  python3 "$root/tools/threads.py" > "$out/threads-start.txt" 2>/dev/null
+  say "keys none (standing)"
+  for n in 02 03 04 05 06 07 08; do pause 30; shot "$n-open"; done
+  python3 "$root/tools/threads.py" > "$out/threads-end.txt" 2>/dev/null
+else
 wait_for 600 smooth; pause 20
 if [ -n "${PLAY_CMD:-}" ]; then pause 60; else wait_for 300 menu_closed || say "the title's overlay did not close"; fi
 shot 01-window
@@ -108,6 +120,7 @@ press down:s sleep:3 up:s
 for n in 02 03 04 05 06 07 08; do pause 30; shot "$n-cutscene"; done
 
 python3 "$root/tools/threads.py" > "$out/threads-end.txt" 2>/dev/null
+fi
 say "end"
 say "texture 'no room' lines in the log: $(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -c 'no room')"
 id=$(window); [ -n "$id" ] && wmctrl -i -c "$id"
