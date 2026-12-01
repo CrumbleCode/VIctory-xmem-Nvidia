@@ -1,7 +1,7 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -29,6 +29,20 @@ fn longest() -> Duration {
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+const REFUSED_RUNS: usize = 2;
+
+fn refusals<'a>(listed: &'a str, revision: &str) -> HashMap<&'a str, usize> {
+    let mut runs = HashMap::new();
+    for line in listed.lines() {
+        if let Some((of, key)) = line.split_once(' ')
+            && of == revision
+        {
+            *runs.entry(key).or_default() += 1;
+        }
+    }
+    runs
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -55,6 +69,7 @@ pub fn run(
     let native = Some(known::artifacts(&dir));
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
+    let refused_file = dir.join("warm-refused.txt");
     let (keys, revised) = known::warm_catalog(&dir);
     if limit.is_none() && !keys.is_empty() {
         known::repair_shaders(&dir)?;
@@ -78,13 +93,19 @@ pub fn run(
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let refused_before = std::fs::read_to_string(&refused_file).unwrap_or_default();
+    let given_up: HashSet<&str> = refusals(&refused_before, &revision)
+        .into_iter()
+        .filter(|&(_, runs)| runs >= REFUSED_RUNS)
+        .map(|(key, _)| key)
+        .collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            if bad.contains(key) {
+            if bad.contains(key) || given_up.contains(key) {
                 return false;
             }
             if let Some(native) = &native {
@@ -102,7 +123,7 @@ pub fn run(
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({fingerprint}), {} bad, {} refused by the host; {} to make, {jobs} processes",
         keys.len(),
         native.as_ref().map_or_else(
             || keys
@@ -113,6 +134,7 @@ pub fn run(
             |n| keys.iter().filter(|k| n.contains(k.as_str())).count()
         ),
         bad.len(),
+        given_up.len(),
         all.len()
     );
     let progress = AtomicUsize::new(0);
@@ -136,6 +158,12 @@ pub fn run(
             .append(true)
             .open(&bad_file)?,
     );
+    let refused_out = Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&refused_file)?,
+    );
     run_batches(
         &all,
         jobs,
@@ -157,6 +185,9 @@ pub fn run(
                 println!("{count} of {}, {:.0} s", all.len(), elapsed.as_secs_f64());
             }
             drop(state);
+            if !there {
+                let _ = writeln!(lock(&refused_out), "{revision} {}", keys[n]);
+            }
             if native.is_none() {
                 let _ = writeln!(lock(&done_out), "{} {}", stamp(n), keys[n]);
             }
@@ -202,19 +233,27 @@ pub fn run(
             .lines()
             .filter_map(|l| l.split(' ').next())
             .collect();
-        let missing = keys
+        let refused_now = std::fs::read_to_string(&refused_file).unwrap_or_default();
+        let refused_now = refusals(&refused_now, &revision);
+        let absent: Vec<&str> = keys
             .iter()
-            .filter(|k| !durable.contains(k.as_str()) && !bad_now.contains(k.as_str()))
+            .map(String::as_str)
+            .filter(|k| !durable.contains(*k) && !bad_now.contains(k))
+            .collect();
+        let missing = absent
+            .iter()
+            .filter(|k| !refused_now.contains_key(*k))
             .count();
         anyhow::ensure!(
             missing == 0 || limit.is_some(),
             "{missing} native pipelines still missing; rerun play to resume"
         );
         println!(
-            "{} of {} native pipelines on disk ({} skipped as bad/hung)",
-            keys.len() - missing - bad_now.len(),
+            "{} of {} native pipelines on disk ({} skipped as bad/hung, {} refused by the host)",
+            keys.iter().filter(|k| durable.contains(k.as_str())).count(),
             keys.len(),
-            bad_now.len()
+            bad_now.len(),
+            absent.len() - missing
         );
     }
     Ok(())
