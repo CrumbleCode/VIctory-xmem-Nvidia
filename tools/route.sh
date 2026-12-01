@@ -52,6 +52,14 @@ wait_for() { # seconds, then the condition
 }
 in_world() { stats | grep -qE 'draws=[3-9][0-9]{3}'; }
 smooth() { stats | grep -qE 'fps=(1[0-9]|[2-9][0-9])\.'; }
+# The title shows an overlay (input context menu=true) for about a minute as
+# the world comes up; a key pressed then does not reach the world.
+menu_closed() {
+  local last
+  last=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep 'input context changed' | tail -1)
+  echo "$last" | grep -q 'menu=false' || return 1
+  (( $(date +%s) - $(date -d "$(echo "$last" | cut -c1-19)Z" +%s) >= 10 ))
+}
 pause() { local until=$(( $(date +%s) + $1 )); while (( $(date +%s) < until )) && game; do sleep 3; done; }
 
 # Memory the last run held comes back within a minute or two; run.sh gives
@@ -75,6 +83,7 @@ say "log $log; settings: $*; available at start $(awk '/MemAvailable/{print int(
 wait_for 5400 in_world || { say "no world"; exit 1; }
 say "world"
 wait_for 600 smooth; pause 20
+wait_for 300 menu_closed || say "the title's overlay did not close"
 shot 01-window
 # The window scene waits for the player: stepping back starts the dormitory
 # cutscene, which walks the player character to the cell corridor (~3.5 minutes).
