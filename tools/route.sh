@@ -8,6 +8,11 @@
 #
 #   tools/route.sh [VAR=value...]      (settings as for run.sh play)
 #
+# ROUTE=street: from a save outside, walking off along the road into new
+# ground, 10 steps of 6 s, a shot after each (fps, streaming, pipelines).
+# ROUTE=wall: the same save, walking into the shop window ahead and standing
+# there (WALK_STEPS, 10): a fixed view of a painted wall for texture tests.
+# QUICK=1 with either: 30 s to settle and 3 steps (~3.5 min).
 # ROUTE=open: from a save in the open world instead (VICTORY_DATA_DIR=<a
 # data folder holding it>): four minutes standing, no keys (OPEN_MINUTES=n
 # for longer). With
@@ -114,7 +119,46 @@ say "log $log; settings: $*; available at start $(awk '/MemAvailable/{print int(
 
 wait_for 5400 in_world || { say "no world"; exit 1; }
 say "world"
-if [ "${ROUTE:-prologue}" = open ]; then
+if [ "${ROUTE:-prologue}" = street ]; then
+  # From the saved spot outside: the object in hand put down (X: the right
+  # stick works the object while it is held), two seconds back off the porch,
+  # then the same steps every run, 6 s each: left along the road, ahead, right,
+  # each into ground not seen yet (garden, road, lawn, a fenced yard); a shot
+  # after each. QUICK=1: the first three steps.
+  if [ "${QUICK:-0}" = 1 ]; then pause 30; else pause 60; fi
+  shot 00-street
+  python3 "$root/tools/threads.py" > "$out/threads-start.txt" 2>/dev/null
+  press x; pause 3
+  press down:s sleep:2 up:s; pause 2
+  # (Not `steps`: that is the step log's path.)
+  walk=(${STREET_STEPS:-a a w d d d d d d d})
+  [ "${QUICK:-0}" = 1 ] && walk=("${walk[@]:0:3}")
+  n=0
+  for k in "${walk[@]}"; do
+    game || break
+    n=$((n + 1))
+    press "down:$k" sleep:6 "up:$k"
+    pause 24
+    shot "$(printf %02d $n)-street"
+  done
+  python3 "$root/tools/threads.py" > "$out/threads-end.txt" 2>/dev/null
+elif [ "${ROUTE:-prologue}" = wall ] || [ "${ROUTE:-prologue}" = walk ]; then
+  # From a save outside: a minute to settle, then the same steps every run,
+  # WALK_STEPS times: walking ahead (W) for 6 s, standing 24 s, a shot after
+  # each (the camera stays behind the player character; no camera keys).
+  # QUICK=1: 30 s to settle and 3 steps (cache and pipeline tests, ~3.5 min).
+  if [ "${QUICK:-0}" = 1 ]; then pause 30; else pause 60; fi
+  shot 00-walk
+  python3 "$root/tools/threads.py" > "$out/threads-start.txt" 2>/dev/null
+  walks=${WALK_STEPS:-10}; [ "${QUICK:-0}" = 1 ] && walks=${WALK_STEPS:-3}
+  for n in $(seq -w 1 "$walks"); do
+    game || break
+    press down:w sleep:6 up:w
+    pause 24
+    shot "$n-walk"
+  done
+  python3 "$root/tools/threads.py" > "$out/threads-end.txt" 2>/dev/null
+elif [ "${ROUTE:-prologue}" = open ]; then
   # From a save in the open world: standing, no keys, the world streaming
   # around (traffic, people) for four minutes, the same for every build.
   pause 90
