@@ -27,16 +27,19 @@ if [ -n "${nvidia_cache_ours:-}" ]; then
 fi
 # (The driver does not make the folder: without it, nothing is cached.)
 [ "$VICTORY_GPU" = nvidia ] && mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
-# NVIDIA's cache wears down as other pipelines go in (nvidia/README.md): a
-# copy of a good one (local/nvidia-shaders-golden) is put back before each
-# release play run.
+# A copy of a cache (local/nvidia-shaders-golden) put back before each release
+# play run, VICTORY_NV_GOLDEN=1 only: it was the remedy for the cache's misses
+# before their cause was found (the embedded samplers' places, above), and
+# would now throw away what runs add.
 if [ -n "${nvidia_cache_ours:-}" ] && [ "$__GL_SHADER_DISK_CACHE_PATH" = "$state/nvidia-shaders" ] &&
-  [ -d "$state/nvidia-shaders-golden" ] && [ "${VICTORY_NV_GOLDEN:-1}" != 0 ]; then
+  [ -d "$state/nvidia-shaders-golden" ] && [ "${VICTORY_NV_GOLDEN:-0}" = 1 ]; then
   entries() { find "$1" -name '*.toc' -printf '%s\n' | awk '{n += $1 / 32} END {printf "%d", n}'; }
   echo "NVIDIA cache: $(entries "$__GL_SHADER_DISK_CACHE_PATH") entries; the golden copy's $(entries "$state/nvidia-shaders-golden") put back"
   rsync -a --delete "$state/nvidia-shaders-golden/" "$__GL_SHADER_DISK_CACHE_PATH/"
 fi
-if [ "$VICTORY_GPU" = nvidia ]; then driver=$VICTORY_UM_LAYER/libvictory_um.so; else driver=$VK_DRIVER_FILES; fi
+# (Kept: the loop below unsets every VICTORY_ variable, this one too.)
+gpu=${VICTORY_GPU:-}
+if [ "$gpu" = nvidia ]; then driver=$VICTORY_UM_LAYER/libvictory_um.so; else driver=$VK_DRIVER_FILES; fi
 if [ ! -f "$exe" ] || [ ! -f "$driver" ]; then echo "not built yet: run $root/setup.sh"; exit 1; fi
 for dev in /sys/bus/pci/devices/*; do
   if [ "$(cat "$dev/vendor")" = 0x1002 ] && [[ $(cat "$dev/class") = 0x03* ]]; then
@@ -45,6 +48,10 @@ for dev in /sys/bus/pci/devices/*; do
 done
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+# NVIDIA: the layer gives the descriptor heap's embedded samplers the same
+# places every run, so the driver's cache keeps pipelines with static samplers
+# (nvidia/README.md; VICTORY_UM_SAMPLER_PLACES= empty: not).
+[ "$gpu" = nvidia ] && export VICTORY_UM_SAMPLER_PLACES=$state/sampler-places.txt
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")

@@ -153,6 +153,13 @@ pub(super) fn pipeline(
     name: &str,
     create: impl Fn(D3D12_CACHED_PIPELINE_STATE) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    // `VICTORY_PSO_BLOBS=0`: no prepared blob read or saved; the driver makes
+    // each pipeline from its description (and its own cache on disk). For
+    // telling the blobs' part from the driver cache's.
+    static BLOBS: OnceLock<bool> = OnceLock::new();
+    if !*BLOBS.get_or_init(|| std::env::var_os("VICTORY_PSO_BLOBS").is_none_or(|v| v != "0")) {
+        return create(D3D12_CACHED_PIPELINE_STATE::default());
+    }
     let dir = super::library::folder().ok_or_else(windows::core::Error::empty)?;
     let key = KEY.with_borrow(|k| k.as_deref().unwrap().to_owned());
     let path = path(&dir, &key);

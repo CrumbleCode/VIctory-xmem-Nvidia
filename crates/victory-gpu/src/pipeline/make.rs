@@ -110,7 +110,13 @@ impl Pending {
                 let made = super::prepared::restoring(&self.key, || {
                     HostPipeline::new(&self.shaders, self.graphics.as_deref())
                 });
-                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                let ms = began.elapsed().as_millis() as u64;
+                super::library::note_time(&self.key, ms);
+                // One line a slow making, to tell from run to run which keys the
+                // driver's cache did not give back.
+                if ms >= 1000 {
+                    tracing::info!(key = self.key, ms, shaders = ?self.shaders, "pipeline made slowly");
+                }
                 made
             };
             let _ = self.made.set(made);

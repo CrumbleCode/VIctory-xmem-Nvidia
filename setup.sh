@@ -115,8 +115,9 @@ step_layer() {
   local out=$deps/um-layer src=$root/nvidia/um-layer
   mkdir -p "$out"
   echo "building the unified memory layer"
+  logged um-layer glslangValidator -V -S comp --target-env vulkan1.3 --vn place_spv -o "$out/sampler_place.h" "$src/sampler_place.comp.txt"
   logged um-layer cc -shared -fPIC -O2 -g -Wall -fvisibility=hidden \
-    -I"$deps/vkd3d/khronos/Vulkan-Headers/include" -o "$out/libvictory_um.so" "$src/um_layer.c" -lpthread
+    -I"$deps/vkd3d/khronos/Vulkan-Headers/include" -I"$out" -o "$out/libvictory_um.so" "$src/um_layer.c" -lpthread
   sed "s|@LIBRARY@|$out/libvictory_um.so|" "$src/VkLayer_victory_unified_memory.json" > "$out/VkLayer_victory_unified_memory.json"
 }
 

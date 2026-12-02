@@ -297,7 +297,16 @@ typedef struct Device {
    F(CreateComputePipelines);
    F(CreateGraphicsPipelines);
    F(CreateShaderModule);
+   F(DestroyShaderModule);
+   F(GetPipelineKeyKHR);
+   F(CreatePipelineBinariesKHR);
+   F(GetPipelineBinaryDataKHR);
+   F(DestroyPipelineBinaryKHR);
+   F(ReleaseCapturedPipelineDataKHR);
 #undef F
+   /* VICTORY_UM_PIPEBIN=<dir>: slow compute pipelines kept as the driver's
+    * own binaries (VK_KHR_pipeline_binary) and made from them later. */
+   bool pipebin;
 
    /* The card's side, on a device that opens title memory. */
    VkQueue bind_queue;
@@ -1662,6 +1671,8 @@ supports_extension(Instance *i, VkPhysicalDevice physical, const char *name)
    return found;
 }
 
+static void places_start(Device *d);
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *alloc,
                    VkDevice *out)
@@ -1686,7 +1697,7 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
    /* What the layer needs of the device: dma-buf memory on both; on a card
     * device, sparse buffers, timeline semaphores and a queue of its own. */
    VkDeviceCreateInfo patched = *info;
-   const char **names = calloc(info->enabledExtensionCount + 2, sizeof(char *));
+   const char **names = calloc(info->enabledExtensionCount + 3, sizeof(char *));
    memcpy(names, info->ppEnabledExtensionNames, info->enabledExtensionCount * sizeof(char *));
    uint32_t name_count = info->enabledExtensionCount;
    const char *wanted[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
@@ -1698,6 +1709,20 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
          names[name_count++] = wanted[e];
       else
          dma_buf = false;
+   }
+   /* VICTORY_UM_PIPEBIN=<dir>: the driver's pipeline binaries, for the
+    * compute pipelines NVIDIA does not keep in its cache on disk. */
+   const char *pipebin_dir = getenv("VICTORY_UM_PIPEBIN");
+   bool pipebin_on = false;
+   VkPhysicalDevicePipelineBinaryFeaturesKHR pipebin_features = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+   if (pipebin_dir && *pipebin_dir && nvidia && supports_extension(inst, physical, "VK_KHR_pipeline_binary")) {
+      if (!has_extension(names, name_count, "VK_KHR_pipeline_binary"))
+         names[name_count++] = "VK_KHR_pipeline_binary";
+      pipebin_features.pipelineBinaries = VK_TRUE;
+      pipebin_features.pNext = (void *)patched.pNext;
+      patched.pNext = &pipebin_features;
+      pipebin_on = true;
    }
    patched.enabledExtensionCount = name_count;
    patched.ppEnabledExtensionNames = names;
@@ -1873,7 +1898,21 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
    F(CreateComputePipelines);
    F(CreateGraphicsPipelines);
    F(CreateShaderModule);
+   F(DestroyShaderModule);
 #undef F
+   places_start(d);
+   if (pipebin_on) {
+#define G(name) d->name = (PFN_vk##name)gdpa(*out, "vk" #name)
+      G(GetPipelineKeyKHR);
+      G(CreatePipelineBinariesKHR);
+      G(GetPipelineBinaryDataKHR);
+      G(DestroyPipelineBinaryKHR);
+      G(ReleaseCapturedPipelineDataKHR);
+#undef G
+      d->pipebin = d->GetPipelineKeyKHR && d->CreatePipelineBinariesKHR && d->GetPipelineBinaryDataKHR &&
+                   d->DestroyPipelineBinaryKHR && d->ReleaseCapturedPipelineDataKHR;
+      fprintf(stderr, "um-layer: pipeline binaries (VICTORY_UM_PIPEBIN): %s\n", d->pipebin ? "on" : "not offered");
+   }
    {
       const char *dir = getenv("VICTORY_UM_PIPEDUMP");
       pthread_mutex_lock(&pipes_lock);
@@ -2695,6 +2734,8 @@ static Map cache_data; /* VkPipelineCache -> initial data size + 1 */
 static pthread_mutex_t pipes_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t pipes[2][8]; /* compute, graphics: made, with data, slow (>100 ms), slow with data, ns total, ns with data */
 static int64_t pipes_said;
+/* VICTORY_UM_PIPEBIN: compute pipelines made from a kept binary (their ns), kept, failed. */
+static uint64_t pipebin_made_ns, pipebin_made_n, pipebin_kept_n, pipebin_fail_n;
 
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo *info, const VkAllocationCallbacks *alloc,
@@ -2735,6 +2776,10 @@ pipes_count(int kind, VkPipelineCache cache, int64_t ns)
              (unsigned long long)p[0], (unsigned long long)p[1], (unsigned long long)p[2],
              (unsigned long long)p[3], p[4] / 1e6 / (p[0] ? p[0] : 1), p[5] / 1e6 / (p[1] ? p[1] : 1));
       }
+      if (getenv("VICTORY_UM_PIPEBIN"))
+         say(1, "pipeline binaries: %llu compute pipelines made from one, mean %.1f ms; %llu kept; %llu failed",
+             (unsigned long long)pipebin_made_n, pipebin_made_ns / 1e6 / (pipebin_made_n ? pipebin_made_n : 1),
+             (unsigned long long)pipebin_kept_n, (unsigned long long)pipebin_fail_n);
    }
    pthread_mutex_unlock(&pipes_lock);
 }
@@ -2886,9 +2931,47 @@ stage_text(const VkPipelineShaderStageCreateInfo *st, char *out, size_t room)
       sources[i] = (sampler ? 'A' : 'a') + (char)(c->source < 25 ? c->source : 25);
       sources[i + 1] = 0;
    }
-   snprintf(out, room, "s%x:%016llx/%s/f%x/sp%016llx/c%016llx[%s]/m%s", st->stage, (unsigned long long)stage_hash(st),
-            st->pName ? st->pName : "-", st->flags, (unsigned long long)spec_hash(st->pSpecializationInfo),
-            (unsigned long long)chain, types, sources);
+   /* The mappings' contents: every field, an embedded sampler by its
+    * description (pointers left out), to tell two runs' requests apart. */
+   uint64_t mh = H0;
+   for (uint32_t i = 0; m && i < m->mappingCount; i++) {
+      const VkDescriptorSetAndBindingMappingEXT *c = &m->pMappings[i];
+      mh = HV(mh, c->descriptorSet);
+      mh = HV(mh, c->firstBinding);
+      mh = HV(mh, c->bindingCount);
+      mh = HV(mh, c->resourceMask);
+      mh = HV(mh, c->source);
+      VkDescriptorMappingSourceDataEXT data = c->sourceData;
+      const VkSamplerCreateInfo *sampler = NULL;
+      if (c->source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT) {
+         sampler = data.constantOffset.pEmbeddedSampler;
+         data.constantOffset.pEmbeddedSampler = NULL;
+      } else if (c->source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT) {
+         sampler = data.pushIndex.pEmbeddedSampler;
+         data.pushIndex.pEmbeddedSampler = NULL;
+      } else if (c->source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_EXT) {
+         sampler = data.indirectIndex.pEmbeddedSampler;
+         data.indirectIndex.pEmbeddedSampler = NULL;
+      } else if (c->source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_ARRAY_EXT) {
+         sampler = data.indirectIndexArray.pEmbeddedSampler;
+         data.indirectIndexArray.pEmbeddedSampler = NULL;
+      } else if (c->source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT) {
+         sampler = data.shaderRecordIndex.pEmbeddedSampler;
+         data.shaderRecordIndex.pEmbeddedSampler = NULL;
+      }
+      mh = HV(mh, data);
+      if (sampler) {
+         VkSamplerCreateInfo sc = *sampler;
+         sc.pNext = NULL;
+         mh = HV(mh, sc);
+         char t[64];
+         mh = HV(mh, (uint64_t){chain_hash(sampler->pNext, t, 0)});
+      }
+   }
+   snprintf(out, room, "s%x:%016llx/%s/f%x/sp%016llx/c%016llx[%s]/m%s/M%016llx", st->stage,
+            (unsigned long long)stage_hash(st), st->pName ? st->pName : "-", st->flags,
+            (unsigned long long)spec_hash(st->pSpecializationInfo), (unsigned long long)chain, types, sources,
+            (unsigned long long)mh);
 }
 
 static void
@@ -2997,12 +3080,246 @@ keep_code(uint64_t h, const void *code, size_t size)
    }
 }
 
+/* VICTORY_UM_SAMPLER_PLACES=<file>: the embedded samplers of the descriptor
+ * heap (VK_EXT_descriptor_heap: vkd3d-proton gives static samplers as
+ * pEmbeddedSampler) get the same places in NVIDIA's reserved sampler range in
+ * every run. The driver gives each new one the next place at pipeline
+ * creation, and a pipeline's key (so its cache entry and binary) holds the
+ * places: with the workers making pipelines in another order every run, a
+ * pipeline with several static samplers had another key every run, and the
+ * slow ones (the ray tracing material resolves, 18-28 s) were made again
+ * every run. So the samplers seen are listed in that file in the order first
+ * seen, and on a new device a small pipeline is made for each listed one, in
+ * that order, before any other, and kept. */
+/* sampler_place.comp.txt (GLSL), compiled by setup.sh (glslangValidator -S comp --vn place_spv). */
+#include "sampler_place.h"
+
+static pthread_mutex_t places_lock = PTHREAD_MUTEX_INITIALIZER;
+static Map places_seen; /* fnv of a sampler's line -> 1 */
+static uint64_t places_made, places_new;
+
+/* A sampler as a line: its fields and reduction mode (-1: none). */
+static bool
+place_line(const VkSamplerCreateInfo *sc, char *out, size_t room)
+{
+   int reduction = -1;
+   for (const VkBaseInStructure *c = sc->pNext; c; c = c->pNext) {
+      if (c->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO)
+         reduction = ((const VkSamplerReductionModeCreateInfo *)c)->reductionMode;
+      else
+         return false; /* not one this replays */
+   }
+   uint32_t lod[3];
+   memcpy(&lod[0], &sc->mipLodBias, 4);
+   memcpy(&lod[1], &sc->minLod, 4);
+   memcpy(&lod[2], &sc->maxLod, 4);
+   uint32_t aniso;
+   memcpy(&aniso, &sc->maxAnisotropy, 4);
+   snprintf(out, room, "%u %d %d %d %d %d %d %08x %u %08x %u %d %08x %08x %d %u %d", sc->flags, sc->magFilter,
+            sc->minFilter, sc->mipmapMode, sc->addressModeU, sc->addressModeV, sc->addressModeW, lod[0],
+            sc->anisotropyEnable, aniso, sc->compareEnable, sc->compareOp, lod[1], lod[2], sc->borderColor,
+            sc->unnormalizedCoordinates, reduction);
+   return true;
+}
+
+static bool
+place_parse(const char *l, VkSamplerCreateInfo *sc, VkSamplerReductionModeCreateInfo *red)
+{
+   unsigned flags, ae, ce, un, lod0, lod1, lod2, aniso;
+   int mag, min, mip, u, v, w, op, border, reduction;
+   if (sscanf(l, "%u %d %d %d %d %d %d %x %u %x %u %d %x %x %d %u %d", &flags, &mag, &min, &mip, &u, &v, &w, &lod0,
+              &ae, &aniso, &ce, &op, &lod1, &lod2, &border, &un, &reduction) != 17)
+      return false;
+   *sc = (VkSamplerCreateInfo){VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+   sc->flags = flags;
+   sc->magFilter = mag;
+   sc->minFilter = min;
+   sc->mipmapMode = mip;
+   sc->addressModeU = u;
+   sc->addressModeV = v;
+   sc->addressModeW = w;
+   memcpy(&sc->mipLodBias, &lod0, 4);
+   sc->anisotropyEnable = ae;
+   memcpy(&sc->maxAnisotropy, &aniso, 4);
+   sc->compareEnable = ce;
+   sc->compareOp = op;
+   memcpy(&sc->minLod, &lod1, 4);
+   memcpy(&sc->maxLod, &lod2, 4);
+   sc->borderColor = border;
+   sc->unnormalizedCoordinates = un;
+   if (reduction >= 0) {
+      *red = (VkSamplerReductionModeCreateInfo){VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, NULL,
+                                                (VkSamplerReductionMode)reduction};
+      sc->pNext = red;
+   }
+   return true;
+}
+
+static const char *
+places_file(void)
+{
+   const char *f = getenv("VICTORY_UM_SAMPLER_PLACES");
+   return f && *f ? f : NULL;
+}
+
+/* The embedded samplers of a stage not listed yet join the list. */
+static void
+places_note(const VkPipelineShaderStageCreateInfo *st)
+{
+   const char *file = places_file();
+   if (!file)
+      return;
+   const VkShaderDescriptorSetAndBindingMappingInfoEXT *m =
+      find(st->pNext, VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+   for (uint32_t i = 0; m && i < m->mappingCount; i++) {
+      const VkDescriptorSetAndBindingMappingEXT *c = &m->pMappings[i];
+      const VkSamplerCreateInfo *sc =
+         c->source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT ? c->sourceData.constantOffset.pEmbeddedSampler
+         : c->source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT    ? c->sourceData.pushIndex.pEmbeddedSampler
+         : c->source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_EXT ? c->sourceData.indirectIndex.pEmbeddedSampler
+                                                                                  : NULL;
+      char l[256];
+      if (!sc || !place_line(sc, l, sizeof(l)))
+         continue;
+      const uint64_t h = fnv(0xcbf29ce484222325ull, l, strlen(l));
+      pthread_mutex_lock(&places_lock);
+      if (!map_get(&places_seen, h)) {
+         map_put(&places_seen, h, (void *)1);
+         FILE *f = fopen(file, "a");
+         if (f) {
+            fprintf(f, "%s\n", l);
+            fclose(f);
+         }
+         places_new++;
+      }
+      pthread_mutex_unlock(&places_lock);
+   }
+}
+
+/* On a new device: a small pipeline for each listed sampler, in the list's
+ * order, kept for the device's life. */
+static void
+places_start(Device *d)
+{
+   const char *file = places_file();
+   if (!file || !d->CreateComputePipelines)
+      return;
+   FILE *f = fopen(file, "r");
+   if (!f)
+      return;
+   char l[256];
+   uint64_t made = 0, refused = 0;
+   uint64_t *here = NULL, here_n = 0, here_room = 0;
+   while (fgets(l, sizeof(l), f)) {
+      l[strcspn(l, "\n")] = 0;
+      VkSamplerCreateInfo sc;
+      VkSamplerReductionModeCreateInfo red;
+      if (!place_parse(l, &sc, &red))
+         continue;
+      const uint64_t h = fnv(0xcbf29ce484222325ull, l, strlen(l));
+      /* Once a device (a line listed twice is made once). */
+      bool twice = false;
+      for (uint64_t k = 0; k < here_n && !twice; k++)
+         twice = here[k] == h;
+      if (twice)
+         continue;
+      if (here_n == here_room) {
+         here_room = here_room ? 2 * here_room : 64;
+         here = realloc(here, here_room * sizeof(*here));
+      }
+      here[here_n++] = h;
+      pthread_mutex_lock(&places_lock);
+      map_put(&places_seen, h, (void *)1);
+      pthread_mutex_unlock(&places_lock);
+      VkDescriptorSetAndBindingMappingEXT maps[3] = {0};
+      for (int i = 0; i < 3; i++) {
+         maps[i].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
+         maps[i].descriptorSet = 0;
+         maps[i].firstBinding = i;
+         maps[i].bindingCount = 1;
+      }
+      maps[0].resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLER_BIT_EXT;
+      maps[0].source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT;
+      maps[0].sourceData.constantOffset.pEmbeddedSampler = &sc;
+      maps[1].resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT;
+      maps[1].source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT;
+      maps[2].resourceMask = VK_SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT_EXT;
+      maps[2].source = VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT;
+      maps[2].sourceData.pushAddressOffset = 0;
+      VkShaderDescriptorSetAndBindingMappingInfoEXT mi = {
+         VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT, NULL, 3, maps};
+      VkShaderModuleCreateInfo code = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, &mi, 0, sizeof(place_spv),
+                                       place_spv};
+      VkPipelineCreateFlags2CreateInfo flags2 = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, NULL,
+                                                 VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT};
+      VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, &flags2};
+      ci.stage = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &code, 0,
+                                                   VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE, "main"};
+      VkPipeline p;
+      if (!d->CreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &ci, NULL, &p))
+         made++; /* kept: its sampler holds its place */
+      else
+         refused++;
+   }
+   fclose(f);
+   free(here);
+   places_made += made;
+   fprintf(stderr, "um-layer: sampler places (VICTORY_UM_SAMPLER_PLACES): %llu listed samplers given their places, "
+           "%llu refused\n", (unsigned long long)made, (unsigned long long)refused);
+}
+
+/* VICTORY_UM_INLINE_SPIRV=1: each module's code kept while it lives, and a
+ * compute pipeline given its code inline instead of the module (maintenance5):
+ * for whether NVIDIA's key of a pipeline depends on the module object. */
+typedef struct Code {
+   size_t size;
+   uint32_t code[];
+} Code;
+static Map module_code;
+
+static bool
+inline_spirv(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *v = getenv("VICTORY_UM_INLINE_SPIRV");
+      on = v && atoi(v) > 0;
+   }
+   return on;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+layer_DestroyShaderModule(VkDevice device, VkShaderModule module, const VkAllocationCallbacks *alloc)
+{
+   Device *d = device_of(device);
+   if (inline_spirv() && module) {
+      pthread_mutex_lock(&pipes_lock);
+      Code *c = map_get(&module_code, (uint64_t)module);
+      map_put(&module_code, (uint64_t)module, NULL);
+      pthread_mutex_unlock(&pipes_lock);
+      free(c);
+   }
+   d->DestroyShaderModule(device, module, alloc);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info, const VkAllocationCallbacks *alloc,
                          VkShaderModule *out)
 {
    Device *d = device_of(device);
    VkResult r = d->CreateShaderModule(device, info, alloc, out);
+   if (!r && inline_spirv()) {
+      Code *c = malloc(sizeof(Code) + info->codeSize);
+      if (c) {
+         c->size = info->codeSize;
+         memcpy(c->code, info->pCode, info->codeSize);
+         pthread_mutex_lock(&pipes_lock);
+         Code *old = map_get(&module_code, (uint64_t)*out);
+         map_put(&module_code, (uint64_t)*out, c);
+         pthread_mutex_unlock(&pipes_lock);
+         free(old);
+      }
+   }
    if (!r && pipedump) {
       const uint64_t h = fnv(0xcbf29ce484222325ull, info->pCode, info->codeSize);
       pthread_mutex_lock(&pipes_lock);
@@ -3013,12 +3330,175 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info, 
    return r;
 }
 
+/* VICTORY_UM_PIPEBIN=<dir>: a compute pipeline is looked up by the driver's
+ * own key (vkGetPipelineKeyKHR) in <dir>/<key>.pbin; found, it is made from
+ * that binary. Not found, it is made with its data captured, and kept as a
+ * binary there when the making took a second or more: NVIDIA's cache on disk
+ * does not give those back from run to run (the ray tracing material resolves,
+ * 18-28 s each). Anything that fails falls back to the plain making. */
+static bool
+pipebin_path(Device *d, VkDevice device, const VkComputePipelineCreateInfo *info, char *path, size_t len,
+             VkPipelineBinaryKeyKHR *key)
+{
+   VkPipelineCreateInfoKHR pci = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, (void *)info};
+   *key = (VkPipelineBinaryKeyKHR){VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+   if (d->GetPipelineKeyKHR(device, &pci, key) || !key->keySize)
+      return false;
+   int n = snprintf(path, len, "%s/", getenv("VICTORY_UM_PIPEBIN"));
+   for (uint32_t i = 0; i < key->keySize && n + 3 < (int)len; i++)
+      n += snprintf(path + n, len - n, "%02x", key->key[i]);
+   snprintf(path + n, len - n, ".pbin");
+   return true;
+}
+
+static VkResult
+pipebin_compute(Device *d, VkDevice device, VkPipelineCache cache, const VkComputePipelineCreateInfo *info,
+                const VkAllocationCallbacks *alloc, VkPipeline *out, bool *done)
+{
+   char path[4300];
+   VkPipelineBinaryKeyKHR key;
+   *done = false;
+   if (!pipebin_path(d, device, info, path, sizeof(path), &key))
+      return VK_SUCCESS;
+   FILE *f = fopen(path, "rb");
+   if (f) {
+      fseek(f, 0, SEEK_END);
+      const long size = ftell(f);
+      rewind(f);
+      void *data = size > 0 ? malloc(size) : NULL;
+      bool read = data && fread(data, 1, size, f) == (size_t)size;
+      fclose(f);
+      if (read) {
+         VkPipelineBinaryDataKHR bd = {(size_t)size, data};
+         VkPipelineBinaryKeysAndDataKHR kd = {1, &key, &bd};
+         VkPipelineBinaryCreateInfoKHR bci = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR, NULL, &kd};
+         VkPipelineBinaryKHR bin = VK_NULL_HANDLE;
+         VkPipelineBinaryHandlesInfoKHR handles = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR, NULL, 1, &bin};
+         const int64_t t0 = now_ns();
+         if (!d->CreatePipelineBinariesKHR(device, &bci, NULL, &handles) && bin) {
+            VkPipelineBinaryInfoKHR bi = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR, info->pNext, 1, &bin};
+            VkComputePipelineCreateInfo from = *info;
+            from.pNext = &bi;
+            VkResult r = d->CreateComputePipelines(device, VK_NULL_HANDLE, 1, &from, alloc, out);
+            d->DestroyPipelineBinaryKHR(device, bin, NULL);
+            if (!r) {
+               pthread_mutex_lock(&pipes_lock);
+               pipebin_made_ns += now_ns() - t0;
+               pipebin_made_n++;
+               pthread_mutex_unlock(&pipes_lock);
+               free(data);
+               *done = true;
+               return r;
+            }
+         }
+         __atomic_add_fetch(&pipebin_fail_n, 1, __ATOMIC_RELAXED);
+      }
+      free(data);
+      return VK_SUCCESS; /* the plain making then */
+   }
+   /* Made with its data captured: the flags of a chained flags2 structure
+    * (vkd3d-proton's) get the capture bit for the call, else one is chained. */
+   VkPipelineCreateFlags2CreateInfo *chained =
+      (VkPipelineCreateFlags2CreateInfo *)find(info->pNext, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO);
+   VkPipelineCreateFlags2CreateInfo own = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, info->pNext,
+                                           (VkPipelineCreateFlags2)info->flags};
+   VkComputePipelineCreateInfo capture = *info;
+   VkPipelineCreateFlags2 was = 0;
+   if (chained) {
+      was = chained->flags;
+      chained->flags |= VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
+   } else {
+      own.flags |= VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
+      capture.pNext = &own;
+   }
+   const int64_t t0 = now_ns();
+   VkResult r = d->CreateComputePipelines(device, cache, 1, &capture, alloc, out);
+   const int64_t ns = now_ns() - t0;
+   if (chained)
+      chained->flags = was;
+   pipes_count(0, cache, ns);
+   dump_compute(info, ns);
+   *done = true;
+   if (r)
+      return r;
+   if (ns >= 1000000000) {
+      VkPipelineBinaryCreateInfoKHR bci = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR, NULL, NULL, *out};
+      VkPipelineBinaryHandlesInfoKHR handles = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+      if (!d->CreatePipelineBinariesKHR(device, &bci, NULL, &handles) && handles.pipelineBinaryCount == 1) {
+         VkPipelineBinaryKHR bin = VK_NULL_HANDLE;
+         handles.pPipelineBinaries = &bin;
+         if (!d->CreatePipelineBinariesKHR(device, &bci, NULL, &handles) && bin) {
+            VkPipelineBinaryDataInfoKHR di = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR, NULL, bin};
+            VkPipelineBinaryKeyKHR bkey = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+            size_t size = 0;
+            if (!d->GetPipelineBinaryDataKHR(device, &di, &bkey, &size, NULL) && size) {
+               void *data = malloc(size);
+               if (data && !d->GetPipelineBinaryDataKHR(device, &di, &bkey, &size, data)) {
+                  /* Kept under the pipeline's key; the binary's own key goes
+                   * with it in the file name's place it is looked up by. */
+                  char tmp[4400];
+                  snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid());
+                  FILE *w = fopen(tmp, "wb");
+                  if (w) {
+                     bool ok = fwrite(data, 1, size, w) == size;
+                     ok = fclose(w) == 0 && ok;
+                     if (ok && !rename(tmp, path))
+                        __atomic_add_fetch(&pipebin_kept_n, 1, __ATOMIC_RELAXED);
+                     else
+                        remove(tmp);
+                  }
+               }
+               free(data);
+            }
+            d->DestroyPipelineBinaryKHR(device, bin, NULL);
+         }
+      } else {
+         __atomic_add_fetch(&pipebin_fail_n, 1, __ATOMIC_RELAXED);
+      }
+   }
+   VkReleaseCapturedPipelineDataInfoKHR rel = {VK_STRUCTURE_TYPE_RELEASE_CAPTURED_PIPELINE_DATA_INFO_KHR, NULL, *out};
+   d->ReleaseCapturedPipelineDataKHR(device, &rel, NULL);
+   return r;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                              const VkComputePipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
                              VkPipeline *out)
 {
    Device *d = device_of(device);
+   for (uint32_t i = 0; i < count; i++)
+      places_note(&infos[i].stage);
+   VkComputePipelineCreateInfo inlined;
+   VkShaderModuleCreateInfo inline_code = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+   Code *held = NULL;
+   if (inline_spirv() && count == 1 && infos[0].stage.module) {
+      pthread_mutex_lock(&pipes_lock);
+      Code *c = map_get(&module_code, (uint64_t)infos[0].stage.module);
+      if (c) {
+         held = malloc(sizeof(Code) + c->size);
+         if (held)
+            memcpy(held, c, sizeof(Code) + c->size);
+      }
+      pthread_mutex_unlock(&pipes_lock);
+      if (held) {
+         inlined = infos[0];
+         inline_code.pNext = inlined.stage.pNext;
+         inline_code.codeSize = held->size;
+         inline_code.pCode = held->code;
+         inlined.stage.pNext = &inline_code;
+         inlined.stage.module = VK_NULL_HANDLE;
+         infos = &inlined;
+      }
+   }
+   if (d->pipebin && count == 1) {
+      bool done;
+      VkResult r = pipebin_compute(d, device, cache, infos, alloc, out, &done);
+      if (done) {
+         free(held);
+         return r;
+      }
+   }
    /* VICTORY_UM_PIPECHECK=2 (with VICTORY_UM_PIPEDUMP=<dir>): the cache data a
     * slow making left is kept in <dir>/<code>.bin, and a later process first
     * makes the pipeline from that alone: across processes, does it hold? */
@@ -3119,6 +3599,7 @@ layer_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t co
       }
       free(data);
    }
+   free(held);
    return r;
 }
 
@@ -3128,6 +3609,9 @@ layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t c
                               VkPipeline *out)
 {
    Device *d = device_of(device);
+   for (uint32_t i = 0; i < count; i++)
+      for (uint32_t k = 0; k < infos[i].stageCount; k++)
+         places_note(&infos[i].pStages[k]);
    const int64_t t0 = now_ns();
    VkResult r = d->CreateGraphicsPipelines(device, cache, count, infos, alloc, out);
    const int64_t ns = now_ns() - t0;
@@ -3186,6 +3670,7 @@ device_function(const char *name)
    D("vkCreatePipelineCache", layer_CreatePipelineCache)
    D("vkCreateShaderModule", layer_CreateShaderModule)
    D("vkCreateComputePipelines", layer_CreateComputePipelines)
+   D("vkDestroyShaderModule", layer_DestroyShaderModule)
    D("vkCreateGraphicsPipelines", layer_CreateGraphicsPipelines)
 #undef D
    return NULL;

@@ -1,0 +1,7 @@
+#version 450
+// One sampler, used: a dummy pipeline that registers an embedded sampler.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler s;
+layout(set = 0, binding = 1) uniform texture2D t;
+layout(set = 0, binding = 2, std430) buffer Out { vec4 v; } o;
+void main() { o.v = textureLod(sampler2D(t, s), vec2(0.5), 0.0); }

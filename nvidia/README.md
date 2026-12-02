@@ -173,12 +173,37 @@ became of it (RTX 4070, driver 615):
   missing from a kitchen, ~8,000 draws a frame dropped against ~2,000), and
   its frame rate is not to be compared.
 
-  So `run.sh` puts a copy of a good cache back before every release play
-  run, if there is one: after two runs have filled a new cache, copy it
-  (`cp -a local/nvidia-shaders local/nvidia-shaders-golden`, ~700 MB).
-  Pipelines of places the copy has not seen are made again in every run,
-  as they would be anyway. `VICTORY_NV_GOLDEN=0` in the environment leaves
-  the cache as it is.
+  A copy of a good cache put back before every run (`VICTORY_NV_GOLDEN=1`,
+  from `local/nvidia-shaders-golden`) helped some runs and not others: the
+  cause was elsewhere.
+
+  **The cause: the places of embedded samplers.** vkd3d-proton gives a root
+  signature's static samplers to the driver as embedded samplers of the
+  descriptor heap (`VK_EXT_descriptor_heap`, `pEmbeddedSampler` in a
+  pipeline's descriptor mapping). NVIDIA gives each new one the next place
+  in its reserved range of the sampler heap when a pipeline with it is made,
+  and the pipeline's key holds the places: its cache entry on disk and its
+  pipeline binary (`VK_KHR_pipeline_binary`, `vkGetPipelineKeyKHR`) go by
+  that key. The workers make pipelines in another order every run, so the
+  places, and the keys of pipelines with static samplers, differed every run
+  although the requests were the same byte for byte (SPIR-V, mappings,
+  embedded samplers' descriptions; `VICTORY_UM_PIPEDUMP`). Key by key over two
+  runs: 838 of 838 compute pipelines without embedded samplers kept their
+  key, those with one 341 of 362, with five or more none; and none of the 116
+  that took a second or more (the ray tracing material resolves,
+  `CS_RaytracingResolve` per material, 18-28 s each on NVIDIA, which is why the
+  street was slow and indoors not). The same was found on Windows with
+  NVIDIA's D3D12 driver (the mandy project's `pipeline/places.rs`).
+
+  So the layer lists the embedded samplers it sees in the order first seen
+  (`local/sampler-places.txt`, set by `run.sh` as `VICTORY_UM_SAMPLER_PLACES`),
+  and on a new device makes a small compute pipeline for each listed one, in
+  that order, before any other, and keeps it: every run then gives every
+  listed sampler the same place. Walking along the street (four minutes,
+  the same cache): compute pipelines 938 ms each on average and 158 of a
+  second or more (1,799 s of compiling) without, 11.5 ms and none (~130 s)
+  with, two runs. A sampler first seen in a run gets its place only from the
+  next one.
 
 `VICTORY_RENDER_SCALE=0.5` (1280x720 inside 2560x1440) is no gain on NVIDIA:
 13.0 and 14.4 frames a second against ~21 at the default 2/3, the picture
@@ -315,6 +340,8 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_PIPELINE_WORKERS=10` | Threads making pipelines (default: two thirds of the processors) |
 | `VICTORY_BVH_BUILDER=0` | Ray tracing structures not built (`run.sh` builds them) |
 | `VICTORY_TEXTURE_POOL_MB=1536` | The most the texture pool holds (default 1536 on NVIDIA, no limit elsewhere; `0`: no limit) |
+| `VICTORY_UM_SAMPLER_PLACES=<file>` | The embedded samplers listed there get the same places in NVIDIA's sampler range every run (set by `run.sh` on NVIDIA to `local/sampler-places.txt`; empty: not) |
+| `VICTORY_NV_GOLDEN=1` | Put `local/nvidia-shaders-golden` back over NVIDIA's play cache before each release play run (off by default) |
 | `VICTORY_HELD_NEUTRAL=0` | A texture slot held back for want of room on the card shows what it showed (default: the neutral texture, so decals are not drawn black meanwhile) |
 | `VICTORY_VRAM_BUDGET_MB=9216` | A ceiling on the card's budget everything sized from it works to |
 | `VICTORY_UM_PIPEDUMP=<dir>` | The layer writes each pipeline request (its parts hashed) and each device to `<dir>`, to compare two runs |
