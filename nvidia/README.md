@@ -163,8 +163,17 @@ became of it (RTX 4070, driver 615):
   (`local/nvidia-shaders-<mode>`), and `play` with another build than the
   release one none: the diagnostics build's compute pipelines took 106 ms
   each without the driver's cache on disk, ~1,500 ms with one (its own new
-  one, or the mixed one). A cache that has gone slow can be moved aside: the
-  next runs fill a new one.
+  one, or the mixed one). Other settings that change the pipelines do the
+  same: two runs at `VICTORY_RENDER_SCALE=0.5` and one at 0.6667 left the
+  cache's index at 6,100 entries (3,700 before), and the next run at the
+  default scale took 930 ms a compute pipeline (20.1 frames a second, the
+  picture right). A cache that has gone slow can be moved aside: the next
+  runs fill a new one.
+
+`VICTORY_RENDER_SCALE=0.5` (1280x720 inside 2560x1440) is no gain on NVIDIA:
+13.0 and 14.4 frames a second against ~21 at the default 2/3, the picture
+black for minutes in both runs (~1,900 compute pipelines the title makes
+anew there, at ~1.3-1.4 s each).
 
 So the first minutes of a run can have those being made, and frames do not
 wait for them as they do on AMD:
