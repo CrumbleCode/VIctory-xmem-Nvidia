@@ -58,7 +58,7 @@ else
         *) say WARN "card $n: $name" "compute $cap: not tested";;
       esac
       mib=${mem%% *}
-      [ "${mib:-0}" -lt 11000 ] 2>/dev/null && say WARN "card $n memory" "$mem: tested with 12 GB; the texture pool and title memory are sized for that"
+      [ "${mib:-0}" -lt 11000 ] 2>/dev/null && say FAIL "card $n memory" "$mem: needs 12 GB; in the world the card holds ~8.6 GB (~3 GB title memory, 1.5 GB texture pool, render targets, ray tracing structures); 8 GB cards do not get to the world"
     done < <(nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader 2>/dev/null)
     [ "$n" -gt 1 ] && say WARN "cards" "$n NVIDIA cards: Vulkan picks the first that has everything (see the probe below); untested"
     bar=$(nvidia-smi -q -d MEMORY 2>/dev/null | awk '/BAR1 Memory Usage/{f=1} f && /Total/{print $3; exit}')
