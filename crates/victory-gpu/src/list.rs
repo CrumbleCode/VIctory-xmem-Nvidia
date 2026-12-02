@@ -680,6 +680,8 @@ extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
+        #[cfg(feature = "diagnostics")]
+        crate::host::rtstamps::pass_cut(&host.list);
         host.close();
     }
     S_OK
@@ -817,6 +819,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if count > 0 {
             with_state(this, |_, state| state.synced(crate::waits::SHADERS));
         }
+        #[cfg(feature = "diagnostics")]
+        crate::host::rtstamps::pass_cut(&list.list);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
@@ -2177,6 +2181,8 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        #[cfg(feature = "diagnostics")]
+        crate::host::rtstamps::pass_cut(&list.list);
         let precise = if asked.named() {
             list.list.precise()
         } else {

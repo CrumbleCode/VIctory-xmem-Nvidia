@@ -20,9 +20,13 @@ if [ -n "${nvidia_cache_ours:-}" ]; then
   if [ "$mode" != play ]; then
     export __GL_SHADER_DISK_CACHE_PATH=$state/nvidia-shaders-$mode
   elif [ "$exe" != "$root/target/x86_64-pc-windows-msvc/release/victory.exe" ]; then
-    export __GL_SHADER_DISK_CACHE_PATH=$state/nvidia-shaders-other
+    # Another build (diagnostics): its compute pipelines took 106 ms each
+    # without the driver's cache on disk, 1,490 ms with a new one of its own.
+    export __GL_SHADER_DISK_CACHE=0 __GL_SHADER_DISK_CACHE_PATH=$state/nvidia-shaders-other
   fi
 fi
+# (The driver does not make the folder: without it, nothing is cached.)
+[ "$VICTORY_GPU" = nvidia ] && mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
 if [ "$VICTORY_GPU" = nvidia ]; then driver=$VICTORY_UM_LAYER/libvictory_um.so; else driver=$VK_DRIVER_FILES; fi
 if [ ! -f "$exe" ] || [ ! -f "$driver" ]; then echo "not built yet: run $root/setup.sh"; exit 1; fi
 for dev in /sys/bus/pci/devices/*; do

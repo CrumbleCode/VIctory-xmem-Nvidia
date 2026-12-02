@@ -35,6 +35,9 @@ pub(crate) enum Kind {
     /// A draw (`VICTORY_DRAW_STAMPS=1`): kept by its pipeline like the
     /// dispatches.
     Draws,
+    /// The work between two of the title's barriers (`VICTORY_PASS_STAMPS=1`),
+    /// kept by its first pipeline.
+    Passes,
 }
 
 impl Kind {
@@ -44,6 +47,7 @@ impl Kind {
             Kind::Walks => "programs that walk the structures",
             Kind::Other => "other dispatches",
             Kind::Draws => "draws",
+            Kind::Passes => "passes between barriers",
         }
     }
 }
@@ -142,6 +146,71 @@ pub(crate) fn draw_before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
         return None;
     }
     start(list)
+}
+
+/// A pass's stamps: what a list has open since its last barrier.
+struct Region {
+    pair: usize,
+    pso: usize,
+    name: String,
+    /// When it opened: a pass still open in a later frame (its list was
+    /// closed by us and recorded again) is not counted.
+    frame: u64,
+}
+
+/// By list: the pass open in it.
+static REGIONS: Mutex<Option<HashMap<usize, Region>>> = Mutex::new(None);
+
+/// Whether the work between the title's barriers is timed
+/// (`VICTORY_PASS_STAMPS=1`). Its stamps stand where the card waits anyway,
+/// so unlike stamps around every draw they keep the work as it overlaps.
+pub(crate) fn passes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PASS_STAMPS").is_some_and(|v| v == "1"))
+}
+
+/// Before a draw or dispatch of the pipeline `pso` (`name`) into `list`: a
+/// pass opens if none is open in it.
+pub(crate) fn pass_call(list: &ID3D12GraphicsCommandList, pso: usize, name: &str) {
+    if !passes_on() {
+        return;
+    }
+    let key = windows::core::Interface::as_raw(list) as usize;
+    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let regions = regions.get_or_insert_with(HashMap::new);
+    if regions.contains_key(&key) {
+        return;
+    }
+    if let Some(pair) = start(list) {
+        regions.insert(
+            key,
+            Region {
+                pair,
+                pso,
+                name: name.to_owned(),
+                frame: crate::frame::current(),
+            },
+        );
+    }
+}
+
+/// At one of the title's barriers in `list`, or its close: the open pass
+/// ends.
+pub(crate) fn pass_cut(list: &ID3D12GraphicsCommandList) {
+    if !passes_on() {
+        return;
+    }
+    let key = windows::core::Interface::as_raw(list) as usize;
+    let region = REGIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|r| r.remove(&key));
+    if let Some(r) = region
+        && r.frame == crate::frame::current()
+    {
+        after_weighted(list, Some(r.pair), Kind::Passes, r.pso, &r.name, 1);
+    }
 }
 
 /// The first stamp of a dispatch about to be recorded into `list`; the pair's
@@ -315,13 +384,19 @@ pub(crate) fn line(frames: f64) {
     };
     read(ring, sums, crate::frame::current());
     let ms = |ticks: u64| ticks as f64 / ring.ticks_per_ms / frames;
-    let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Other, Kind::Draws]
-        .iter()
-        .map(|k| {
-            let (n, t) = sums.kinds.get(k).copied().unwrap_or_default();
-            format!("{} {:.1} ms in {:.0}", k.name(), ms(t), n as f64 / frames)
-        })
-        .collect();
+    let mut kinds: Vec<String> = [
+        Kind::Builder,
+        Kind::Walks,
+        Kind::Other,
+        Kind::Draws,
+        Kind::Passes,
+    ]
+    .iter()
+    .map(|k| {
+        let (n, t) = sums.kinds.get(k).copied().unwrap_or_default();
+        format!("{} {:.1} ms in {:.0}", k.name(), ms(t), n as f64 / frames)
+    })
+    .collect();
     kinds.push(format!(
         "{:.1} pairs not written",
         sums.lost as f64 / frames

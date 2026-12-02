@@ -3981,6 +3981,17 @@ impl State {
         }
     }
 
+    /// Diagnostics: a pass opens before this call if none is open
+    /// (`VICTORY_PASS_STAMPS=1`).
+    #[cfg(feature = "diagnostics")]
+    fn pass_call(&self, list: &HostList) {
+        if crate::host::rtstamps::passes_on()
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+        {
+            crate::host::rtstamps::pass_call(&list.list, p.pso.as_raw() as usize, &p.name);
+        }
+    }
+
     /// Diagnostics: the second stamp of a draw just recorded
     /// (`VICTORY_DRAW_STAMPS=1`), kept by the bound pipeline.
     #[cfg(feature = "diagnostics")]
@@ -4087,6 +4098,8 @@ impl State {
         let probed = self.probe_before(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
+        #[cfg(feature = "diagnostics")]
+        self.pass_call(list);
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
         // SAFETY: an open list with everything set.
@@ -4792,6 +4805,8 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh");
                     #[cfg(feature = "diagnostics")]
+                    self.pass_call(list);
+                    #[cfg(feature = "diagnostics")]
                     let drawn = crate::host::rtstamps::draw_before(&list.list);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
@@ -5017,6 +5032,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
             #[cfg(feature = "diagnostics")]
+            self.pass_call(list);
+            #[cfg(feature = "diagnostics")]
             let drawn = crate::host::rtstamps::draw_before(&list.list);
             #[cfg(feature = "diagnostics")]
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
@@ -5126,6 +5143,8 @@ impl State {
             // SAFETY: an open list with everything set.
             #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
+            #[cfg(feature = "diagnostics")]
+            self.pass_call(list);
             #[cfg(feature = "diagnostics")]
             let drawn = crate::host::rtstamps::draw_before(&list.list);
             #[cfg(feature = "diagnostics")]
@@ -5479,6 +5498,8 @@ impl State {
         self.follow(list, kind == DISPATCH, "before");
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        #[cfg(feature = "diagnostics")]
+        self.pass_call(list);
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH {
             crate::host::rtstamps::before(&list.list)
