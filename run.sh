@@ -98,7 +98,7 @@ if (( cap < 2048 )); then
   cap=2048
 fi
 log=
-if [ ! -f /proc/self/fd/1 ] || { [ "$mode" = play ] && [ "${AUTO_ENTER:-0}" = 1 ]; }; then
+if [ ! -f /proc/self/fd/1 ] || { [ "$mode" = play ] && [ -n "${AUTO_ENTER:-}" ] && [ "$AUTO_ENTER" != 0 ]; }; then
   log=$state/run/$mode-$(date +%Y%m%d-%H%M%S).log
   ln -sfn "$log" "$state/run/last.log"
   exec > >(tee "$log") 2>&1
@@ -110,10 +110,18 @@ if [ "$mode" = play ]; then
   "$root/tools/doctor.sh" --brief "$@" | sed 's/^/doctor: /'
   [ "${PIPESTATUS[0]}" = 0 ] || echo "doctor: something above FAILs; run.sh doctor tells more"
 fi
-# AUTO_ENTER=1: Enter at the game's account picker once its menu has stayed
-# open a few seconds by its log (`tools/press.py`, X11; the keyboard goes back
-# to the window that had it).
+# AUTO_ENTER=1: Enter at the game's account picker, pressed through the
+# stand-in pad (VICTORY_KEYS: no focus, no X11 needed) at times past it, and no
+# more once the world draws (VICTORY_KEYS_WORLD_DRAWS: 1,000 draws a frame or
+# more; the picker, menus and loading screens draw a few hundred at most).
+# Reported to work where key events sent to the window did not.
+# AUTO_ENTER=xtest: as before, once its menu has stayed open a few seconds by
+# its log (tools/press.py, X11; the keyboard goes back to the window that had it).
 if [ "$mode" = play ] && [ "${AUTO_ENTER:-0}" = 1 ]; then
+  export VICTORY_KEYS=${VICTORY_KEYS:-25:Enter,30:Enter,35:Enter,45:Enter,60:Enter,75:Enter,90:Enter}
+  export VICTORY_KEYS_WORLD=${VICTORY_KEYS_WORLD:-100000:Enter}
+  export VICTORY_KEYS_WORLD_DRAWS=${VICTORY_KEYS_WORLD_DRAWS:-1000:1000000}
+elif [ "$mode" = play ] && [ "${AUTO_ENTER:-0}" = xtest ]; then
   (python3 "$root/tools/press.py" --log "$log" --wait 7200 --settle "${AUTO_ENTER_AFTER:-3}" Return >/dev/null 2>&1 &)
 fi
 cd "$root"

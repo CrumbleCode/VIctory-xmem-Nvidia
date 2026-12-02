@@ -38,7 +38,7 @@ else
     elif [[ $ver == 620.70.* ]]; then
       say FAIL "NVIDIA driver $ver" "620.70 corrupts a driver table on the kind of mapping the layer makes (open-gpu-kernel-modules #1540); use 615"
     elif [ "$(vnum "$ver")" -lt "$(vnum 615.0.0)" ]; then
-      say WARN "NVIDIA driver $ver" "older than 615, which is what is tested ($tested_driver); a 595 driver was reported to draw the world black"
+      say WARN "NVIDIA driver $ver" "not tested here ($tested_driver is); 595 was reported to work (RTX 3090)"
     elif [ "${ver%%.*}" = 615 ]; then
       say PASS "NVIDIA driver $ver" "tested: $tested_driver"
     else
@@ -52,7 +52,7 @@ else
       name=$(xargs <<<"$name"); cap=$(xargs <<<"$cap"); mem=$(xargs <<<"$mem")
       case "$cap" in
         8.9) say PASS "card $n: $name" "Ada (compute $cap), $mem: what is tested";;
-        8.6|8.7|8.0) say WARN "card $n: $name" "Ampere (compute $cap): not tested; a 3090 was reported to draw the world black on driver 595";;
+        8.6|8.7|8.0) say WARN "card $n: $name" "Ampere (compute $cap): not tested here; reported to work (RTX 3090, driver 595, ~14 fps with ray tracing)";;
         7.5) say WARN "card $n: $name" "Turing (compute $cap): not tested";;
         12.*|10.*) say WARN "card $n: $name" "Blackwell (compute $cap): not tested here (others run it)";;
         *) say WARN "card $n: $name" "compute $cap: not tested";;

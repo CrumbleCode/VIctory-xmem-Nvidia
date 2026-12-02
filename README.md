@@ -54,8 +54,8 @@ PASS, WARN or FAIL with why; `play` prints its warnings in short.
 
 ## Needs
 
-- An NVIDIA RTX card with the open kernel modules, driver 615 (tested; a 595
-  driver was reported to draw the world black; avoid 620.70.x, which can
+- An NVIDIA RTX card with the open kernel modules, driver 615 (tested here;
+  595 was reported to work on an RTX 3090; avoid 620.70.x, which can
   freeze the desktop on failed GPU mappings:
   [NVIDIA PR #1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542)).
 - Resizable BAR on (BIOS: Above 4G Decoding and Re-Size BAR).
@@ -66,14 +66,21 @@ PASS, WARN or FAIL with why; `play` prints its warnings in short.
 
 ## Known problems
 
-- Only Ada (RTX 40) is tested. An RTX 3090 (Ampere) on driver 595 was
-  reported to draw the world black (the HUD right) at 5-7 fps after a full
-  warm: driver 615 is the first thing to try.
+- Only Ada (RTX 40) is tested here. An RTX 3090 (Ampere) on driver 595 was
+  reported to work (~14 fps over 40 minutes with ray tracing, the card the
+  limit). Its world was black for the first 10-20 minutes before: NVIDIA's
+  shader cache missed the large ray tracing pipelines every start (their
+  embedded samplers' places differed from run to run), fixed since; see
+  [nvidia/README.md](nvidia/README.md#shaders-and-pipelines).
 - On Cinnamon the desktop was reported to crash with the game in a window:
   `VICTORY_FULLSCREEN=1`.
-- The first run on a new NVIDIA shader cache (and the first after a
+- The very first run on a new NVIDIA shader cache (and the first after a
   translator change) misses objects for its first minutes while pipelines
   are made.
+- Where Enter does not reach the account screen (key events to the window
+  lost), `AUTO_ENTER=1` presses it through the game's stand-in pad instead
+  (at set times until the world draws); by hand:
+  `VICTORY_KEYS=25:Enter,30:Enter,35:Enter,45:Enter,60:Enter,75:Enter,90:Enter`.
 - `setup.sh` asks for Microsoft's license for the Windows SDK; without a
   terminal, read it and run it again with `ACCEPT_MS_LICENSE=1`.
 
@@ -106,6 +113,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `MUTE=1` | No sound |
+| `AUTO_ENTER=1` | Pass the account screen by itself (Enter through the stand-in pad until the world draws; `AUTO_ENTER=xtest`: X11 key events to the window, as before) |
 
 The NVIDIA settings are in [nvidia/README.md](nvidia/README.md#settings).
 
