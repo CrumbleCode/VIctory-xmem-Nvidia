@@ -15,6 +15,14 @@ if [ -z "${EXE:-}" ]; then
 else
   exe="$EXE"
 fi
+# NVIDIA's cache of play runs keeps the release build's pipelines alone (env.sh).
+if [ -n "${nvidia_cache_ours:-}" ]; then
+  if [ "$mode" != play ]; then
+    export __GL_SHADER_DISK_CACHE_PATH=$state/nvidia-shaders-$mode
+  elif [ "$exe" != "$root/target/x86_64-pc-windows-msvc/release/victory.exe" ]; then
+    export __GL_SHADER_DISK_CACHE_PATH=$state/nvidia-shaders-other
+  fi
+fi
 if [ "$VICTORY_GPU" = nvidia ]; then driver=$VICTORY_UM_LAYER/libvictory_um.so; else driver=$VK_DRIVER_FILES; fi
 if [ ! -f "$exe" ] || [ ! -f "$driver" ]; then echo "not built yet: run $root/setup.sh"; exit 1; fi
 for dev in /sys/bus/pci/devices/*; do

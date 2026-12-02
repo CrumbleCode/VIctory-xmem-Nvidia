@@ -3981,6 +3981,24 @@ impl State {
         }
     }
 
+    /// Diagnostics: the second stamp of a draw just recorded
+    /// (`VICTORY_DRAW_STAMPS=1`), kept by the bound pipeline.
+    #[cfg(feature = "diagnostics")]
+    fn draw_stamped(&self, list: &HostList, pair: Option<usize>) {
+        if pair.is_none() {
+            return;
+        }
+        let (pso, name) = crate::pipeline::host_pipeline(self.pipeline as This)
+            .map_or((0, "?"), |p| (p.pso.as_raw() as usize, p.name.as_str()));
+        crate::host::rtstamps::after(
+            &list.list,
+            pair,
+            crate::host::rtstamps::Kind::Draws,
+            pso,
+            name,
+        );
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
@@ -4774,12 +4792,16 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh");
                     #[cfg(feature = "diagnostics")]
+                    let drawn = crate::host::rtstamps::draw_before(&list.list);
+                    #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         self.tiled(list, p, false, false, None);
                     }
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
+                    #[cfg(feature = "diagnostics")]
+                    self.draw_stamped(list, drawn);
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -4995,6 +5017,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
             #[cfg(feature = "diagnostics")]
+            let drawn = crate::host::rtstamps::draw_before(&list.list);
+            #[cfg(feature = "diagnostics")]
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, false, None);
             }
@@ -5004,6 +5028,8 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drop(_sample);
+            #[cfg(feature = "diagnostics")]
+            self.draw_stamped(list, drawn);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5101,6 +5127,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let _sample = crate::host::rtstamps::sample(|| &list.list, "game: draw");
             #[cfg(feature = "diagnostics")]
+            let drawn = crate::host::rtstamps::draw_before(&list.list);
+            #[cfg(feature = "diagnostics")]
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, true, None);
             }
@@ -5110,6 +5138,8 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drop(_sample);
+            #[cfg(feature = "diagnostics")]
+            self.draw_stamped(list, drawn);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5217,6 +5247,12 @@ impl State {
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
+        }
+        // Programs left out on purpose (`VICTORY_LEAVE_OUT`), as in
+        // [`Self::dispatch`]: before, an indirect one ran all the same (the
+        // water's tiled volumetrics, 2.6 ms of the card a frame).
+        if crate::pipeline::is_left_out(self.pipeline as This) {
+            return true;
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -5447,7 +5483,7 @@ impl State {
         let stamp = if kind == DISPATCH {
             crate::host::rtstamps::before(&list.list)
         } else {
-            None
+            crate::host::rtstamps::draw_before(&list.list)
         };
         #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(
@@ -5485,7 +5521,11 @@ impl State {
             crate::host::rtstamps::after(
                 &list.list,
                 stamp,
-                self.stamp_kind(p),
+                if kind == DISPATCH {
+                    self.stamp_kind(p)
+                } else {
+                    crate::host::rtstamps::Kind::Draws
+                },
                 p.pso.as_raw() as usize,
                 &p.name,
             );

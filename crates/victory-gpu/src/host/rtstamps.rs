@@ -32,6 +32,9 @@ pub(crate) enum Kind {
     Walks,
     /// Any other compute dispatch.
     Other,
+    /// A draw (`VICTORY_DRAW_STAMPS=1`): kept by its pipeline like the
+    /// dispatches.
+    Draws,
 }
 
 impl Kind {
@@ -40,6 +43,7 @@ impl Kind {
             Kind::Builder => "the structure builder",
             Kind::Walks => "programs that walk the structures",
             Kind::Other => "other dispatches",
+            Kind::Draws => "draws",
         }
     }
 }
@@ -127,6 +131,17 @@ impl Host {
             })
         }
     }
+}
+
+/// The first stamp of a draw about to be recorded into `list`
+/// (`VICTORY_DRAW_STAMPS=1`); the pair's place, for [`after`] with
+/// [`Kind::Draws`].
+pub(crate) fn draw_before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DRAW_STAMPS").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    start(list)
 }
 
 /// The first stamp of a dispatch about to be recorded into `list`; the pair's
@@ -300,7 +315,7 @@ pub(crate) fn line(frames: f64) {
     };
     read(ring, sums, crate::frame::current());
     let ms = |ticks: u64| ticks as f64 / ring.ticks_per_ms / frames;
-    let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Other]
+    let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Other, Kind::Draws]
         .iter()
         .map(|k| {
             let (n, t) = sums.kinds.get(k).copied().unwrap_or_default();
@@ -317,7 +332,7 @@ pub(crate) fn line(frames: f64) {
     );
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
-    for (pso, (kind, n, t)) in top.into_iter().take(12) {
+    for (pso, (kind, n, t)) in top.into_iter().take(20) {
         let name = sums.names.get(&pso).map_or("?", String::as_str);
         tracing::info!(
             "renderer port RT: dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",

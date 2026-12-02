@@ -99,7 +99,34 @@ Two of the programs that run now, the decal heaps' defragmenters
 frame (`VICTORY_RT_STAMPS=1`, diagnostics build): the window scene of the
 prologue ran at 12.5 frames a second with them and at 16-17 without, where it
 ran before. They are left out on NVIDIA (`VICTORY_LEAVE_OUT`), as the other
-NVIDIA forks leave them out; they never ran here before either. NVIDIA makes pipelines far more slowly than
+NVIDIA forks leave them out; they never ran here before either. A program
+dispatched indirectly was not left out before (now it is): with the other
+fork's list (also heat haze and the water's tiled volumetrics), the water's
+`CS_TransmissionVolumetrics_Tiled_LocalLights` still ran, 2.6 ms a frame
+indoors.
+
+Where the card's time goes, standing indoors in the open world
+(`VICTORY_RT_STAMPS=1 VICTORY_DRAW_STAMPS=1`, diagnostics build: a pair of
+stamps around every dispatch and draw, which keeps them from overlapping, so
+the sums are higher than in a plain run; the order is what counts): draws 85
+ms a frame in 5,200, dispatches 38 ms in 2,600. The title's vertex programs
+run as mesh programs (wave64, 128 lanes, up to 128 vertices and primitives);
+the costliest, per frame:
+
+| ms | count | pass |
+|---:|---:|---|
+| 6.3 | 230 | G-buffer (`MS_VS_TransformD` with `PS_DeferredTextured`) |
+| 4.5 | 358 | cascade shadows (`MS_VS_CascadeShadows_draw`) |
+| 4.3 | 226 | cascade shadows, skinned |
+| 4.3 | 110 | cascade shadows, skinned, textured |
+| 3.9 | 229 | depth, skinned (`MS_VS_DepthSkin`) |
+| 2.8 | 1 | `CS_Slod_BatchCull` |
+| 2.6 | 1 | the water's tiled volumetrics (left out with the list above) |
+| 2.6 | 497 | `CS_ComputeImposterTransform` |
+| 2.2 | 142 | `MS_VS_OctaSLOD` |
+| 2.2 | 98 | G-buffer (`MS_VS_TransformD` with `PS_TexturedDeferred`) |
+
+NVIDIA makes pipelines far more slowly than
 RADV (median 0.4 s, p90 10 s): `warm` prepares the title's ~94,000 for hours
 the first time. `VICTORY_PREPARE=0` starts without preparing.
 
@@ -124,6 +151,14 @@ became of it (RTX 4070, driver 615):
   (`local/nvidia-shaders`, `__GL_SHADER_DISK_CACHE_PATH`) gave them back from
   its second run: 164 ms, then 19 ms in the open world, 253 ms in the
   prologue. Its first run makes them all, with passes missing meanwhile.
+  It must hold the play runs' pipelines alone: after two runs of the
+  diagnostics build (whose translations differ) had gone into it, the same
+  release runs took 984 and then 1,491 ms a compute pipeline, worse than an
+  empty cache's first run (114 ms; then 19.7 and 12.1 ms, 21.5-21.9 frames a
+  second). So `run.sh` gives `warm` and `shaders` a folder each
+  (`local/nvidia-shaders-<mode>`), and `play` with another build than the
+  release one `local/nvidia-shaders-other`. A cache that has gone slow can be
+  moved aside: the next runs fill a new one.
 
 So the first minutes of a run can have those being made, and frames do not
 wait for them as they do on AMD:
@@ -235,7 +270,7 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_UM_LOG=2` | The layer says more (`0` quiet, `1` two lines every 10 s: binds, submissions that waited for them, the longest flush, split and unaligned pages, card memory handles; the driver's budget and use of each heap and what was allocated through the layer, by kind; since the line before, the longest a bind took from its sending until a submission saw it done, how many took 100 ms or more, and the most sendings not yet done) |
 | `VICTORY_UM_LAYER_DISABLE=1` | Load without the layer. xmem has no path without unified memory (no copies kept in step): it stops at the start then |
 | `VICTORY_PREPARE=0` | Start without preparing the known pipelines |
-| `__GL_SHADER_DISK_CACHE_PATH=<dir>` | NVIDIA's shader cache on disk (default `local/nvidia-shaders`, the game's own; set in the environment). A new one makes the slow compute pipelines all in its first run |
+| `__GL_SHADER_DISK_CACHE_PATH=<dir>` | NVIDIA's shader cache on disk (default `local/nvidia-shaders` for release play runs, `local/nvidia-shaders-<mode>` for `warm` and `shaders`, `local/nvidia-shaders-other` for other builds; set in the environment, it is used for all). A new one makes the slow compute pipelines all in its first run |
 | `VICTORY_DISPATCH_WAIT_MS=8000` | What a frame's dispatches wait for their pipelines in all (default: 100 on NVIDIA, 8000 on AMD) |
 | `VICTORY_DRAW_WAIT_MS=500` | The same for draws (default: 50 on NVIDIA, 500 on AMD) |
 | `VICTORY_WARM_LONGEST_S=300` | `warm`: how long one pipeline may take before it counts as one the compiler hangs on (default 45) |

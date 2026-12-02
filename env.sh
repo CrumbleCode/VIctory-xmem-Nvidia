@@ -32,7 +32,14 @@ if [ "$VICTORY_GPU" = nvidia ]; then
   # grown to 9 GB through warms, gave back hardly any of the ~600 compute
   # pipelines NVIDIA makes slowly (590 ms each on average, every run); a
   # fresh one gave them back from its second run (164 ms, then 19 ms).
-  export __GL_SHADER_DISK_CACHE_PATH=${__GL_SHADER_DISK_CACHE_PATH:-$state/nvidia-shaders}
+  # It must hold the play runs' pipelines alone: once the diagnostics
+  # build's had gone in too, the same runs took 1,491 ms a compute pipeline,
+  # worse than with an empty cache (114 ms). run.sh gives warm, shaders and
+  # any other build a folder of their own.
+  if [ -z "${__GL_SHADER_DISK_CACHE_PATH:-}" ]; then
+    nvidia_cache_ours=1
+    export __GL_SHADER_DISK_CACHE_PATH=$state/nvidia-shaders
+  fi
   export VICTORY_UM_LAYER=$root/deps/um-layer
   export VK_LAYER_PATH=$VICTORY_UM_LAYER${VK_LAYER_PATH:+:$VK_LAYER_PATH}
   export VK_INSTANCE_LAYERS=VK_LAYER_VICTORY_unified_memory${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}
