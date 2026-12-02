@@ -28,6 +28,11 @@ if [ "$VICTORY_GPU" = nvidia ]; then
   # the title's ~95,000 pipelines take more, and dropped ones are compiled again.
   export __GL_SHADER_DISK_CACHE=1 __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
   export __GL_SHADER_DISK_CACHE_SIZE=${__GL_SHADER_DISK_CACHE_SIZE:-32000000000}
+  # A cache of the game's own, apart from ~/.cache/nvidia: the shared one,
+  # grown to 9 GB through warms, gave back hardly any of the ~600 compute
+  # pipelines NVIDIA makes slowly (590 ms each on average, every run); a
+  # fresh one gave them back from its second run (164 ms, then 19 ms).
+  export __GL_SHADER_DISK_CACHE_PATH=${__GL_SHADER_DISK_CACHE_PATH:-$state/nvidia-shaders}
   export VICTORY_UM_LAYER=$root/deps/um-layer
   export VK_LAYER_PATH=$VICTORY_UM_LAYER${VK_LAYER_PATH:+:$VK_LAYER_PATH}
   export VK_INSTANCE_LAYERS=VK_LAYER_VICTORY_unified_memory${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}

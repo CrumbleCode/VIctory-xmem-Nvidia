@@ -9,7 +9,8 @@
 #   tools/route.sh [VAR=value...]      (settings as for run.sh play)
 #
 # ROUTE=open: from a save in the open world instead (VICTORY_DATA_DIR=<a
-# data folder holding it>): four minutes standing, no keys. With
+# data folder holding it>): four minutes standing, no keys (OPEN_MINUTES=n
+# for longer). With
 # SAVES_FROM=<a fixed copy of the save folder> SAVES_TO=<that folder in the
 # data folder>, every run starts from the same save.
 # OUT=<folder> keeps the screenshots and the step log (default
@@ -120,7 +121,12 @@ if [ "${ROUTE:-prologue}" = open ]; then
   shot 01-open
   python3 "$root/tools/threads.py" > "$out/threads-start.txt" 2>/dev/null
   say "keys none (standing)"
-  for n in 02 03 04 05 06 07 08; do pause 30; shot "$n-open"; done
+  # OPEN_MINUTES=<n> for a longer stand (a shot every 5 minutes past 4).
+  if [ "${OPEN_MINUTES:-4}" -le 4 ]; then
+    for n in 02 03 04 05 06 07 08; do pause 30; shot "$n-open"; done
+  else
+    for n in $(seq -w 2 $(( OPEN_MINUTES / 5 + 1 ))); do pause 300; game || break; shot "$n-open"; done
+  fi
   python3 "$root/tools/threads.py" > "$out/threads-end.txt" 2>/dev/null
 else
 wait_for 600 smooth; pause 20

@@ -116,16 +116,25 @@ became of it (RTX 4070, driver 615):
 - Some 600 compute pipelines (1-18 s each, ~2,200 s in all) are compiled
   again in every process: the driver makes them from its cache data in no time
   within one process, but not in the next, even from the data of that one
-  pipeline alone (`VICTORY_UM_PIPECHECK=3`). No setting of the driver changes
-  it. They are not saved again (that only added each making to the blob, up to
-  6 MB a blob).
+  pipeline alone (`VICTORY_UM_PIPECHECK=3`). They are not saved again (that
+  only added each making to the blob, up to 6 MB a blob). What does change it
+  is the driver's own cache on disk: the shared `~/.cache/nvidia`, grown to
+  9 GB through warms, gave hardly any back (590 ms a compute pipeline on
+  average, every run), while a cache of the game's own
+  (`local/nvidia-shaders`, `__GL_SHADER_DISK_CACHE_PATH`) gave them back from
+  its second run: 164 ms, then 19 ms in the open world, 253 ms in the
+  prologue. Its first run makes them all, with passes missing meanwhile.
 
-So the first minutes of a run have those being made, and frames do not wait
-for them as they do on AMD:
+So the first minutes of a run can have those being made, and frames do not
+wait for them as they do on AMD:
 
 - a frame's dispatches wait 100 ms in all for their pipelines (8 s on AMD),
   its draws 50 ms (500 ms on AMD); with AMD's, the world ran at 0.2 frames a
   second for its first ~5 minutes, and at ~2 for minutes more;
+- a dispatch whose pipeline a frame waited out is not waited for again
+  until it is made: frames that waited 100 ms each for one seconds from done
+  held some runs at 7 frames a second throughout;
+- the workers run at idle priority (nice 19), below the title's threads;
 - pipelines whose latest making took a second or more never take the last 3
   workers, which are kept for those draws wait for;
 - a dispatch or draw without its pipeline is left out of that frame.
@@ -226,6 +235,7 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_UM_LOG=2` | The layer says more (`0` quiet, `1` two lines every 10 s: binds, submissions that waited for them, the longest flush, split and unaligned pages, card memory handles; the driver's budget and use of each heap and what was allocated through the layer, by kind; since the line before, the longest a bind took from its sending until a submission saw it done, how many took 100 ms or more, and the most sendings not yet done) |
 | `VICTORY_UM_LAYER_DISABLE=1` | Load without the layer. xmem has no path without unified memory (no copies kept in step): it stops at the start then |
 | `VICTORY_PREPARE=0` | Start without preparing the known pipelines |
+| `__GL_SHADER_DISK_CACHE_PATH=<dir>` | NVIDIA's shader cache on disk (default `local/nvidia-shaders`, the game's own; set in the environment). A new one makes the slow compute pipelines all in its first run |
 | `VICTORY_DISPATCH_WAIT_MS=8000` | What a frame's dispatches wait for their pipelines in all (default: 100 on NVIDIA, 8000 on AMD) |
 | `VICTORY_DRAW_WAIT_MS=500` | The same for draws (default: 50 on NVIDIA, 500 on AMD) |
 | `VICTORY_WARM_LONGEST_S=300` | `warm`: how long one pipeline may take before it counts as one the compiler hangs on (default 45) |
