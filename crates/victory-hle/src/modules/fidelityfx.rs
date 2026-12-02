@@ -21,9 +21,12 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_gpu::object::Object;
+use victory_gpu::streamline::{self, Taken, Upscale, plan::Camera};
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::core::Interface;
 
@@ -382,17 +385,171 @@ fn host_state(state: u32) -> Option<u32> {
     })
 }
 
+/// The title's own exports kept for the hooks here to call when no PC
+/// FidelityFX provider is present.
+static ORIGINALS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+const LOADER_DLL: &str = "amd_fidelityfx_loader_xbox.dll";
+const NAMES: [&str; 5] = [
+    "ffxCreateContext",
+    "ffxDestroyContext",
+    "ffxConfigure",
+    "ffxQuery",
+    "ffxDispatch",
+];
+
+/// Binds the title's imports of the FidelityFX loader to the hooks here when
+/// Streamline is serving (DLSS or frame generation), keeping the title's own
+/// addresses for calls that no PC provider can answer.
+pub struct Interpose<'a> {
+    pub inner: &'a dyn victory_loader::ImportResolver,
+}
+
+impl victory_loader::ImportResolver for Interpose<'_> {
+    fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+        let found = self.inner.resolve(dll, symbol);
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+            return found;
+        }
+        match (&found, symbol) {
+            (
+                &victory_loader::Resolution::Found { address, .. },
+                victory_pe::ImportSymbol::Name { name, .. },
+            ) => match interpose(name, address) {
+                Some(ours) => victory_loader::Resolution::Found {
+                    address: ours,
+                    provenance: victory_loader::Provenance::Hle,
+                },
+                None => found,
+            },
+            _ => found,
+        }
+    }
+}
+
+fn interpose(name: &str, original: usize) -> Option<usize> {
+    let i = NAMES.iter().position(|n| *n == name)?;
+    ORIGINALS[i].store(original, Ordering::Relaxed);
+    Some(
+        [
+            ffxCreateContext as *const () as usize,
+            ffxDestroyContext as *const () as usize,
+            ffxConfigure as *const () as usize,
+            ffxQuery as *const () as usize,
+            ffxDispatch as *const () as usize,
+        ][i],
+    )
+}
+
+fn original(i: usize) -> Option<*const ()> {
+    let address = ORIGINALS[i].load(Ordering::Relaxed);
+    (address != 0).then_some(address as *const ())
+}
+
+fn call_original_create(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
+    let Some(create) = original(0) else { return NO_PROVIDER };
+    // SAFETY: the title's own export, with its declared signature.
+    unsafe { std::mem::transmute::<*const (), Create>(create)(context, desc, memory) }
+}
+
+fn call_original_call(i: usize, context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    let Some(call) = original(i) else { return NO_PROVIDER };
+    // SAFETY: the title's own export, with its declared signature.
+    unsafe { std::mem::transmute::<*const (), Call>(call)(context, desc) }
+}
+
+fn call_original_destroy(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    let Some(destroy) = original(1) else { return NO_PROVIDER };
+    // SAFETY: the title's own export, with its declared signature.
+    unsafe { std::mem::transmute::<*const (), Destroy>(destroy)(context, memory) }
+}
+
+/// Registers a context made by the title's own loader, for DLSS's dispatch
+/// hook; the creation description is kept for its flags and sizes.
+fn register_original(context: *mut *mut c_void, desc: *mut Header) {
+    let description = if unsafe { (*desc).kind } == CREATE_UPSCALE {
+        // SAFETY: an upscaler description, by its type.
+        unsafe { desc.cast::<CreateUpscale>().read() }
+    } else {
+        CreateUpscale {
+            header: Header { kind: CREATE_UPSCALE, next: null_mut() },
+            flags: 0,
+            max_render: [0, 0],
+            max_output: [0, 0],
+            message: 0,
+        }
+    };
+    let backend = Backend {
+        header: Header { kind: 0, next: null_mut() },
+        device: null_mut(),
+    };
+    let version = OverrideVersion {
+        header: Header { kind: 0, next: null_mut() },
+        id: 0,
+    };
+    CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        unsafe { *context } as usize,
+        Arc::new(Context {
+            live: Mutex::new(true),
+            first_dispatch: std::sync::Once::new(),
+            creation: CreateChain {
+                description: Box::new(description),
+                _backend: Box::new(backend),
+                _version: Box::new(version),
+            },
+        }),
+    );
+}
+
+fn original_dispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    call_original_call(4, context, desc)
+}
+
 extern "C" fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
     memory: *const c_void,
 ) -> u32 {
-    let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
-    };
     if context.is_null() || desc.is_null() {
         return PARAMETER;
     }
+    let Some(host) = HOST.get() else {
+        // The title's own (shipping) FSR 4 accepts only up to 1920x1080.
+        // A 1440p title asks for a larger context: make the shipping context
+        // at its ceiling, then keep the title's larger sizes in the context
+        // we register for DLSS's dispatch (DLSS does not use the shipping
+        // context's table). The description itself is restored after the
+        // call so the title's own chains see the original sizes.
+        let mut saved = None;
+        let mut clamped = false;
+        if unsafe { (*desc).kind } == CREATE_UPSCALE {
+            // SAFETY: an upscaler description, by its type.
+            let original = unsafe { desc.cast::<CreateUpscale>().read() };
+            let mut shipping = original;
+            let ceiling = [1920, 1080];
+            shipping.max_render[0] = shipping.max_render[0].min(ceiling[0]);
+            shipping.max_render[1] = shipping.max_render[1].min(ceiling[1]);
+            shipping.max_output[0] = shipping.max_output[0].min(ceiling[0]);
+            shipping.max_output[1] = shipping.max_output[1].min(ceiling[1]);
+            if shipping.max_render != original.max_render || shipping.max_output != original.max_output {
+                // SAFETY: the title's description, written only for the call.
+                unsafe { desc.cast::<CreateUpscale>().write(shipping) };
+                clamped = true;
+            }
+            saved = Some(original);
+        }
+        let code = call_original_create(context, desc, memory);
+        if code == OK {
+            if clamped {
+                // SAFETY: restore the title's own sizes after the shipping
+                // context was made; DLSS's registered copy keeps them.
+                if let Some(original) = saved {
+                    unsafe { desc.cast::<CreateUpscale>().write(original) };
+                }
+            }
+            register_original(context, desc);
+        }
+        return code;
+    };
     // SAFETY: the title passes a chain of descriptions.
     let kind = unsafe { (*desc).kind };
     if kind != CREATE_UPSCALE {
@@ -478,13 +635,19 @@ extern "C" fn ffxCreateContext(
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
-    let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
-    };
     if context.is_null() {
         return PARAMETER;
     }
-    // SAFETY: the title passes its context. Capture its value before destroy clears it.
+    let Some(host) = HOST.get() else {
+        let handle = unsafe { *context } as usize;
+        let code = call_original_destroy(context, memory);
+        if code == OK {
+            CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+            streamline::upscaler_destroyed(handle);
+        }
+        return code;
+    };
+    // SAFETY: the title passes its context.
     let handle = unsafe { *context } as usize;
     let ctx = CONTEXTS
         .lock()
@@ -516,18 +679,20 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    // SAFETY: the title passes its context and descriptions.
-    HOST.get()
-        .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
+    if let Some(host) = HOST.get() {
+        // SAFETY: the title passes its context and descriptions.
+        return unsafe { (host.configure)(context, desc) };
+    }
+    call_original_call(2, context, desc)
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
-    };
     if desc.is_null() {
         return PARAMETER;
     }
+    let Some(host) = HOST.get() else {
+        return call_original_call(3, context, desc);
+    };
     // SAFETY: the title passes a description.
     let kind = unsafe { (*desc).kind };
     // Substitute the native device; the SDK returns values through the
@@ -554,21 +719,22 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
-    };
     if desc.is_null() {
         return PARAMETER;
     }
     // SAFETY: the title passes a description.
     let kind = unsafe { (*desc).kind };
     if kind != DISPATCH_UPSCALE {
-        once!(
-            warn,
-            kind = format_args!("{kind:#x}"),
-            "FidelityFX: only upscaling runs on the host; a dispatch was refused"
-        );
-        return UNKNOWN_TYPE;
+        if let Some(host) = HOST.get() {
+            once!(
+                warn,
+                kind = format_args!("\"{kind:#x}\""),
+                provider = host.provider_id,
+                "FidelityFX: only upscaling runs on the host; a dispatch was refused"
+            );
+            return UNKNOWN_TYPE;
+        }
+        return original_dispatch(context, desc);
     }
     // SAFETY: an upscaling, by its type.
     let mut dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
@@ -595,11 +761,14 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         .get(&handle)
         .cloned();
     let Some(ctx) = ctx else {
-        once!(
-            warn,
-            "FidelityFX dispatch referenced an unregistered context"
-        );
-        return PARAMETER;
+        if HOST.get().is_some() {
+            once!(
+                warn,
+                "FidelityFX dispatch referenced an unregistered context"
+            );
+            return PARAMETER;
+        }
+        return original_dispatch(context, desc);
     };
     let live = ctx.live.lock().unwrap_or_else(|e| e.into_inner());
     if !*live {
@@ -616,6 +785,38 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             max_render = ?create.max_render, max_output = ?create.max_output,
             "FidelityFX rejected dispatch dimensions outside the context's allocations");
         return PARAMETER;
+    };
+    if dispatch.list.is_null() {
+        once!(warn, "FidelityFX dispatch has no command list");
+        return PARAMETER;
+    }
+    // DLSS, in place of the title's FidelityFX upscaling (Streamline serving).
+    let up = Upscale {
+        context: handle,
+        list: dispatch.list.cast::<Object>().cast_const(),
+        resources: dispatch.resources.map(|r| {
+            (r.resource.cast::<Object>().cast_const(), r.state)
+        }),
+        camera: Camera {
+            jitter: dispatch.jitter,
+            motion_scale: dispatch.motion_scale,
+            render: dispatch.render_size,
+            output: output_size,
+            near: f32::from_bits(dispatch.settings[5]),
+            far: f32::from_bits(dispatch.settings[6]),
+            fov_y: f32::from_bits(dispatch.settings[7]),
+            reset: dispatch.settings[4] != 0,
+            flags: create.flags,
+        },
+        pre_exposure: f32::from_bits(dispatch.settings[3]),
+        frame_ms: f32::from_bits(dispatch.settings[2]),
+        view_space_to_meters: f32::from_bits(dispatch.settings[8]),
+    };
+    if matches!(streamline::upscale(&up), Taken::Dlss) {
+        return OK;
+    }
+    let Some(host) = HOST.get() else {
+        return original_dispatch(context, desc);
     };
     let list = dispatch.list.cast::<Object>().cast_const();
     victory_gpu::external::record(list, |list| {

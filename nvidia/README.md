@@ -6,6 +6,11 @@ and to the card at once, through `VkMemoryAliasInfoRADV`. NVIDIA's driver
 cannot be patched, so `um-layer/` is a Vulkan layer that gives `crate::um`
 the same calls with what the driver already has. Nothing in Mesa is built.
 
+DLSS Super Resolution and DLSS Frame Generation are supported on this fork:
+see [DLSS.md](DLSS.md) for the build/run switches and the verified RTX 4090
+result (DLSS Quality + 2x frame generation, with the title's Series X ray
+tracing profile).
+
 ## How the layer does it
 
 | RADV patch | NVIDIA layer |

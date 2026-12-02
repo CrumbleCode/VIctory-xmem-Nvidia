@@ -68,6 +68,16 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// The line of submissions runs (every submission is sent ahead).
+pub(crate) fn line_on() -> bool {
+    true
+}
+
+/// Frames the title has begun.
+pub(crate) fn frame_count() -> u64 {
+    crate::frame::current()
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {
