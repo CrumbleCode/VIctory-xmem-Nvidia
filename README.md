@@ -42,12 +42,40 @@ whole core (the submitting thread 9-15 ms of a 55-77 ms frame). The title's
 ray-traced light costs some 10 ms a frame (13.6-15.1 frames a second with
 it, 16.1-18.5 without: `VICTORY_BVH_BUILDER=0`).
 
+## Tested on
+
+One machine: Ryzen 7 5800X, 32 GB RAM, RTX 4070 12 GB (Ada), Linux Mint /
+Ubuntu 24.04 base under X11 (Cinnamon), NVIDIA 615.71.09 with the open kernel
+modules, GE-Proton 11-15, 2560x1440. Nothing else has been run here yet.
+
+`./run.sh doctor` checks a machine against this (driver, kernel modules,
+Resizable BAR, Vulkan extensions, card, Proton, RAM, disk, desktop) and says
+PASS, WARN or FAIL with why; `play` prints its warnings in short.
+
 ## Needs
 
-- An NVIDIA RTX card, driver 590 or later with the open kernel modules (615
-  tested; avoid 620.70.x, which can freeze the desktop on failed GPU mappings:
+- An NVIDIA RTX card with the open kernel modules, driver 615 (tested; a 595
+  driver was reported to draw the world black; avoid 620.70.x, which can
+  freeze the desktop on failed GPU mappings:
   [NVIDIA PR #1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542)).
 - Resizable BAR on (BIOS: Above 4G Decoding and Re-Size BAR).
+- To build: LLVM 19 or newer (clang-cl, lld-link, llvm-lib; versioned names
+  such as `clang-cl-20` are found), the MinGW toolchain with widl, Rust
+  (rustup), glslang, meson's needs; `setup.sh` names what is missing with the
+  command that installs it on Debian/Ubuntu/Mint, Fedora and Arch.
+
+## Known problems
+
+- Only Ada (RTX 40) is tested. An RTX 3090 (Ampere) on driver 595 was
+  reported to draw the world black (the HUD right) at 5-7 fps after a full
+  warm: driver 615 is the first thing to try.
+- On Cinnamon the desktop was reported to crash with the game in a window:
+  `VICTORY_FULLSCREEN=1`.
+- The first run on a new NVIDIA shader cache (and the first after a
+  translator change) misses objects for its first minutes while pipelines
+  are made.
+- `setup.sh` asks for Microsoft's license for the Windows SDK; without a
+  terminal, read it and run it again with `ACCEPT_MS_LICENSE=1`.
 
 ## Run
 
