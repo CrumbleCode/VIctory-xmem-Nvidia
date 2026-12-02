@@ -1,6 +1,8 @@
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 [ -f "$root/run.conf" ] && source "$root/run.conf"
 state=$root/local
+# Tools setup.sh found under versioned names (clang-cl-20...), linked here.
+[ -d "$root/deps/bin" ] && export PATH="$root/deps/bin:$PATH"
 export WINEPREFIX=$state/prefix
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEFSYNC=${WINEFSYNC:-1}

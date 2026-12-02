@@ -60,15 +60,103 @@ source_of() {
   echo "$stamp" > "$dir/.git/um-stamp"
 }
 
+# The package that gives each tool, by distribution (`pkg <tool>`).
+distro() { . /etc/os-release 2>/dev/null; echo "${ID:-unknown} ${ID_LIKE:-}"; }
+pkg() {
+  local t=$1
+  case "$(distro)" in
+    *arch*)
+      case "$t" in
+        xz) echo xz;; python3) echo python;; ninja) echo ninja;; glslangValidator) echo glslang;;
+        clang-cl) echo clang;; lld-link) echo lld;; llvm-lib) echo llvm;;
+        x86_64-w64-mingw32-gcc) echo mingw-w64-gcc;; x86_64-w64-mingw32-strip) echo mingw-w64-binutils;;
+        widl) echo wine;; cargo|rustup) echo rustup;; systemd-run) echo systemd;; unshare) echo util-linux;;
+        *) echo "$t";;
+      esac;;
+    *fedora*|*rhel*)
+      case "$t" in
+        xz) echo xz;; ninja) echo ninja-build;; glslangValidator) echo glslang;;
+        clang-cl) echo clang;; lld-link) echo lld;; llvm-lib) echo llvm;;
+        x86_64-w64-mingw32-gcc) echo mingw64-gcc;; x86_64-w64-mingw32-strip) echo mingw64-binutils;;
+        widl) echo mingw64-tools;; cargo|rustup) echo rustup;; systemd-run) echo systemd;; unshare) echo util-linux;;
+        *) echo "$t";;
+      esac;;
+    *debian*|*ubuntu*)
+      case "$t" in
+        xz) echo xz-utils;; ninja) echo ninja-build;; glslangValidator) echo glslang-tools;;
+        clang-cl) echo clang-19;; lld-link) echo lld-19;; llvm-lib) echo llvm-19;;
+        x86_64-w64-mingw32-gcc|x86_64-w64-mingw32-strip) echo mingw-w64;;
+        widl) echo mingw-w64-tools;; cargo|rustup) echo rustup;; systemd-run) echo systemd;; unshare) echo util-linux;;
+        *) echo "$t";;
+      esac;;
+    *) echo "$t";;
+  esac
+}
+install_hint() {
+  local pkgs=$(for t in "$@"; do pkg "$t"; done | sort -u | paste -sd' ')
+  case "$(distro)" in
+    *arch*) echo "  sudo pacman -S --needed $pkgs";;
+    *fedora*|*rhel*) echo "  sudo dnf install $pkgs";;
+    *debian*|*ubuntu*) echo "  sudo apt install $pkgs";;
+    *) echo "  (packages for: $*)";;
+  esac
+}
+
+# A tool also found under a versioned name (clang-cl-20, /usr/lib/llvm-20/bin,
+# x86_64-w64-mingw32-widl...): the newest is linked into deps/bin, which
+# env.sh puts first on PATH. Prints the path it uses, or nothing.
+versioned() {
+  local t=$1 best="" bestv=0 c v
+  for c in $(compgen -c "$t-" 2>/dev/null | sort -u) /usr/lib/llvm-*/bin/"$t"; do
+    case "$c" in
+      /*) [ -x "$c" ] || continue; v=$(sed -E 's|.*/llvm-([0-9]+)/.*|\1|' <<<"$c");;
+      *) v=${c##*-}; c=$(command -v "$c") || continue;;
+    esac
+    [[ $v =~ ^[0-9]+$ ]] || continue
+    if [ "$v" -gt "$bestv" ]; then best=$c; bestv=$v; fi
+  done
+  [ -n "$best" ] && echo "$best"
+}
+clang_major() { "$1" --version 2>/dev/null | grep -oE 'clang version [0-9]+' | grep -oE '[0-9]+$'; }
+
 step_tools() {
-  local missing=()
-  for t in git curl unzip tar xz python3 ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-strip widl cargo rustup make flex bison systemd-run unshare; do
+  local missing=() t found
+  mkdir -p "$deps/bin"
+  case ":$PATH:" in *":$deps/bin:"*) ;; *) export PATH="$deps/bin:$PATH";; esac
+  # clang-cl, lld-link, llvm-lib: of LLVM 19 or newer (the Windows SDK xwin
+  # fetches has an STL that wants clang 19); a newer versioned one is taken
+  # over an older plain one.
+  for t in clang-cl lld-link llvm-lib; do
+    found=$(command -v "$t" || true)
+    if [ "$t" = clang-cl ] && [ -n "$found" ] && [ "$(clang_major "$found")" -lt 19 ] 2>/dev/null; then
+      found=""
+    fi
+    if [ -z "$found" ] || [ "$(dirname "$found")" = "$deps/bin" ]; then
+      found=$(versioned "$t" || true)
+      if [ -n "$found" ]; then ln -sfn "$found" "$deps/bin/$t"; echo "using $found as $t"; fi
+    fi
+    [ -n "$found" ] || missing+=("$t")
+  done
+  if command -v clang-cl >/dev/null && [ "$(clang_major "$(command -v clang-cl)")" -lt 19 ] 2>/dev/null; then
+    echo "clang-cl is $(clang_major "$(command -v clang-cl)"): 19 or newer is needed"
+    missing+=(clang-cl)
+  fi
+  if ! command -v widl >/dev/null; then
+    for found in x86_64-w64-mingw32-widl $(compgen -c widl- 2>/dev/null); do
+      if command -v "$found" >/dev/null; then ln -sfn "$(command -v "$found")" "$deps/bin/widl"; echo "using $found as widl"; break; fi
+    done
+  fi
+  for t in git curl unzip tar xz python3 ninja glslangValidator x86_64-w64-mingw32-gcc x86_64-w64-mingw32-strip widl cargo rustup make flex bison systemd-run unshare; do
     command -v "$t" >/dev/null || missing+=("$t")
   done
   if [ -z "${PROTON_DIR:-}" ]; then
     command -v wine >/dev/null || missing+=(wine)
   fi
-  if (( ${#missing[@]} )); then echo "install first: ${missing[*]}"; exit 1; fi
+  if (( ${#missing[@]} )); then
+    echo "install first: ${missing[*]}"
+    install_hint "${missing[@]}"
+    exit 1
+  fi
   if ! "$deps/venv/bin/python3" -c "import mesonbuild, mako, yaml, packaging" 2>/dev/null; then
     python3 -m venv "$deps/venv"
     "$deps/venv/bin/pip" install -q --disable-pip-version-check meson mako pyyaml packaging
@@ -79,8 +167,21 @@ step_sdk() {
   if [ -d "$deps/msvc/VC" ]; then return; fi
   fetch "${XWIN[@]}" "$deps/xwin.tar.gz"
   tar -xzf "$deps/xwin.tar.gz" -C "$deps" --strip-components 1 --wildcards '*/xwin'
+  # Microsoft's license for the Windows SDK and MSVC: accepted by the user
+  # (a prompt, or ACCEPT_MS_LICENSE=1), never for them.
+  if [ "${ACCEPT_MS_LICENSE:-0}" != 1 ]; then
+    echo "The Windows SDK and MSVC are Microsoft's, under its license:"
+    echo "  https://go.microsoft.com/fwlink/?LinkId=2086102"
+    if [ -t 0 ]; then
+      read -r -p "Do you accept it? [y/N] " answer
+      case "$answer" in y|Y|yes|Yes) ;; *) echo "not accepted: nothing fetched"; exit 1;; esac
+    else
+      echo "Not asked (no terminal): read it, then run setup.sh again with ACCEPT_MS_LICENSE=1"
+      exit 1
+    fi
+  fi
   echo "fetching the windows sdk"
-  "$deps/xwin" --cache-dir "$deps/xwin-cache" splat --use-winsysroot-style --preserve-ms-arch-notation --output "$deps/msvc"
+  "$deps/xwin" --accept-license --cache-dir "$deps/xwin-cache" splat --use-winsysroot-style --preserve-ms-arch-notation --output "$deps/msvc"
   rm -rf "$deps/xwin-cache" "$deps/xwin.tar.gz" "$deps/xwin"
 }
 
@@ -118,6 +219,7 @@ step_layer() {
   logged um-layer glslangValidator -V -S comp --target-env vulkan1.3 --vn place_spv -o "$out/sampler_place.h" "$src/sampler_place.comp.txt"
   logged um-layer cc -shared -fPIC -O2 -g -Wall -fvisibility=hidden \
     -I"$deps/vkd3d/khronos/Vulkan-Headers/include" -I"$out" -o "$out/libvictory_um.so" "$src/um_layer.c" -lpthread
+  logged um-layer cc -O2 -Wall -I"$deps/vkd3d/khronos/Vulkan-Headers/include" -o "$out/vkprobe" "$src/vkprobe.c" -ldl
   sed "s|@LIBRARY@|$out/libvictory_um.so|" "$src/VkLayer_victory_unified_memory.json" > "$out/VkLayer_victory_unified_memory.json"
 }
 
