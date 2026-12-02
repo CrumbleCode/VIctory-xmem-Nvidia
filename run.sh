@@ -27,6 +27,15 @@ if [ -n "${nvidia_cache_ours:-}" ]; then
 fi
 # (The driver does not make the folder: without it, nothing is cached.)
 [ "$VICTORY_GPU" = nvidia ] && mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
+# NVIDIA's cache wears down as other pipelines go in (nvidia/README.md): a
+# copy of a good one (local/nvidia-shaders-golden) is put back before each
+# release play run.
+if [ -n "${nvidia_cache_ours:-}" ] && [ "$__GL_SHADER_DISK_CACHE_PATH" = "$state/nvidia-shaders" ] &&
+  [ -d "$state/nvidia-shaders-golden" ] && [ "${VICTORY_NV_GOLDEN:-1}" != 0 ]; then
+  entries() { find "$1" -name '*.toc' -printf '%s\n' | awk '{n += $1 / 32} END {printf "%d", n}'; }
+  echo "NVIDIA cache: $(entries "$__GL_SHADER_DISK_CACHE_PATH") entries; the golden copy's $(entries "$state/nvidia-shaders-golden") put back"
+  rsync -a --delete "$state/nvidia-shaders-golden/" "$__GL_SHADER_DISK_CACHE_PATH/"
+fi
 if [ "$VICTORY_GPU" = nvidia ]; then driver=$VICTORY_UM_LAYER/libvictory_um.so; else driver=$VK_DRIVER_FILES; fi
 if [ ! -f "$exe" ] || [ ! -f "$driver" ]; then echo "not built yet: run $root/setup.sh"; exit 1; fi
 for dev in /sys/bus/pci/devices/*; do

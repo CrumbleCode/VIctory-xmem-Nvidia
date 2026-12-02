@@ -168,7 +168,17 @@ became of it (RTX 4070, driver 615):
   cache's index at 6,100 entries (3,700 before), and the next run at the
   default scale took 930 ms a compute pipeline (20.1 frames a second, the
   picture right). A cache that has gone slow can be moved aside: the next
-  runs fill a new one.
+  runs fill a new one. The very first run on a new cache misses objects for
+  its first minutes (draws dropped while their pipelines are made: a stove
+  missing from a kitchen, ~8,000 draws a frame dropped against ~2,000), and
+  its frame rate is not to be compared.
+
+  So `run.sh` puts a copy of a good cache back before every release play
+  run, if there is one: after two runs have filled a new cache, copy it
+  (`cp -a local/nvidia-shaders local/nvidia-shaders-golden`, ~700 MB).
+  Pipelines of places the copy has not seen are made again in every run,
+  as they would be anyway. `VICTORY_NV_GOLDEN=0` in the environment leaves
+  the cache as it is.
 
 `VICTORY_RENDER_SCALE=0.5` (1280x720 inside 2560x1440) is no gain on NVIDIA:
 13.0 and 14.4 frames a second against ~21 at the default 2/3, the picture
