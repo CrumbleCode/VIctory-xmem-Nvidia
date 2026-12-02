@@ -271,6 +271,34 @@ run for an hour yet, so 1,536 stays the default.
 are built in title memory (`VICTORY_BVH_IN_PLACE=1`), and the memory panel's
 "RT" is render targets.
 
+### Where the card waits on the street (2026-12-02): not on memory
+
+On the street route (RTX 4070 on PCIe 3.0 x16, default settings, RT on) the
+card is "99 % busy" at ~115 W of 200 and 6 % of its memory bandwidth
+(`nvidia-smi dmon`), which looked like a card waiting on PCIe. Measured
+(`VICTORY_UM_RESIDENCY_LOG`):
+
+- Title memory the card sees: 3.7 GB in card pools (the write-combined
+  memory, which is all of it that goes there: the room for title memory is
+  6.1 GB), 11.1 GB in RAM pools (memory the title reaches cached: commits
+  of protection 0x22004, ~2.5 GB at 0x100400000-0x1a0400000, and the
+  physical pages it maps into its 24 GB view at 0x900400000 and up). The
+  card's heap 8.6 of a 10.1 GB budget, steady; nothing moved out.
+- The card reads ~2.2 GB/s over PCIe (~150 MB a frame), the same with the
+  ray tracing builder off (mem-rtoff: 18.9 frames a second against 15.1:
+  ray tracing costs ~13 ms a frame, all of it the card's own work; its
+  structures are already on the card).
+- Cached title memory put on the card (an opt-in test, not kept: 563 MB of
+  the 0x22004 commits, 0.5 GB left under the budget), two runs a side,
+  interleaved: 15.7 and 14.0 frames a second against 15.5 and 15.4, PCIe
+  reads 2.27-2.38 GB/s on both sides, the picture the same.
+
+So the frame is not held by where title memory lives. What does hold it
+looks like what dfmbrollins/victory-linux-nvidia (Kowalski) measured with
+Nsight on the same layer: the card's shader throughput mostly unused,
+~13,600 small commands and ~1,500 barriers a frame, and 64-lane waves
+emulated on 32-lane ones; plus ray tracing's ~13 ms.
+
 ## Stalls while the title streams
 
 Where the prologue moves from one scene to the next, the frame rate fell to
