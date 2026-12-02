@@ -318,6 +318,10 @@ fn begun_before(view: &View) -> Option<u64> {
     crate::pool::begun_before(texture)
 }
 
+/// Slots held for want of room that showed the neutral texture meanwhile
+/// ([`HostHeap::texture_slot_held`]), since the start.
+pub(crate) static HELD_NEUTRAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Slots shown late, the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
@@ -1123,11 +1127,14 @@ impl TextureQueue {
     /// reached: the ones whose host copy exists and only wants bringing up
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
-    fn hold(&mut self, index: u32, write: u64) {
+    /// Whether the slot was not held before.
+    fn hold(&mut self, index: u32, write: u64) -> bool {
         if self.edit_wait(index, write, |w| w.due = u64::MAX) {
-            self.held.insert(index, write);
+            let new = self.held.insert(index, write).is_none();
             self.sleepers.insert((write, index));
+            return new;
         }
+        false
     }
 
     /// The card has room again at `frame`: the slots held back for lack of
@@ -2225,11 +2232,25 @@ impl HostHeap {
     }
 
     /// See [`TextureQueue::hold`].
-    pub(crate) fn texture_slot_held(&self, index: u32, write: u64) {
-        self.textures
+    /// Holds slot `index` back for want of room on the card. A slot held
+    /// anew that shows nothing of its texture yet shows the neutral texture
+    /// meanwhile (`VICTORY_HELD_NEUTRAL=0`: what it showed): a slot left
+    /// null read zeros, and decals the title drew from one were black
+    /// patches until room came, minutes later on a full card.
+    pub(crate) fn texture_slot_held(&self, index: u32, write: u64, handle: Option<u64>) {
+        let new = self
+            .textures
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .hold(index, write);
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if new
+            && let Some(handle) = handle
+            && *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_NEUTRAL").is_none_or(|v| v != "0"))
+            && self.show_later(index, handle)
+        {
+            HELD_NEUTRAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// See [`TextureQueue::room`].

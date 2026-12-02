@@ -231,6 +231,17 @@ nothing missing to be seen.
 A lower budget alone (`VICTORY_VRAM_BUDGET_MB=9728`) changed nothing: the pool
 still grew to 60 blocks while the world loaded.
 
+"Nothing missing" held for that scene, not for a busy street: there ~19,000
+textures wait for room (the panel's texture queue), and a slot whose texture
+waits showed what it showed before, null for a new one. Decals drawn from such
+a slot (peeled paint on a wall) were black patches for the first five minutes
+or so, until room came. Now a slot held back for want of room that shows
+nothing of its texture yet shows the neutral texture meanwhile
+(`VICTORY_HELD_NEUTRAL=0`: as before). With it the same wall was right from
+the first minute (pool 1,536 MB, two runs); a pool of 2,560 MB did that too
+(two runs, 17-21 frames a second, 0.5 GB more of the card), but has not been
+run for an hour yet, so 1,536 stays the default.
+
 `run.sh` turns the title's ray tracing structure builder on; its structures
 are built in title memory (`VICTORY_BVH_IN_PLACE=1`), and the memory panel's
 "RT" is render targets.
@@ -304,6 +315,7 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_PIPELINE_WORKERS=10` | Threads making pipelines (default: two thirds of the processors) |
 | `VICTORY_BVH_BUILDER=0` | Ray tracing structures not built (`run.sh` builds them) |
 | `VICTORY_TEXTURE_POOL_MB=1536` | The most the texture pool holds (default 1536 on NVIDIA, no limit elsewhere; `0`: no limit) |
+| `VICTORY_HELD_NEUTRAL=0` | A texture slot held back for want of room on the card shows what it showed (default: the neutral texture, so decals are not drawn black meanwhile) |
 | `VICTORY_VRAM_BUDGET_MB=9216` | A ceiling on the card's budget everything sized from it works to |
 | `VICTORY_UM_PIPEDUMP=<dir>` | The layer writes each pipeline request (its parts hashed) and each device to `<dir>`, to compare two runs |
 | `VICTORY_UM_PIPECHECK=1`, `2`, `3` | The layer makes a compute pipeline that took over a second again: from its cache's data (`1`); from the data an earlier run kept in the dump folder, kept with the cache (`2`) or alone (`3`) |
