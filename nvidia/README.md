@@ -205,10 +205,23 @@ became of it (RTX 4070, driver 615):
   with, two runs. A sampler first seen in a run gets its place only from the
   next one.
 
-`VICTORY_RENDER_SCALE=0.5` (1280x720 inside 2560x1440) is no gain on NVIDIA:
-13.0 and 14.4 frames a second against ~21 at the default 2/3, the picture
-black for minutes in both runs (~1,900 compute pipelines the title makes
-anew there, at ~1.3-1.4 s each).
+`VICTORY_RENDER_SCALE` (the title's own upscaler; 2/3 by default) is a small
+gain on NVIDIA now that its pipelines come from the cache: the street, four
+minutes, a fill run then a measured one, each scale with a shader cache of
+its own (a copy of the play cache, so that the play cache keeps the default
+scale's pipelines alone):
+
+| Scale | Inside 2560x1440 | Frames a second | 5 % low | Card heap, most |
+|---|---|---|---|---|
+| 2/3 (default) | 1706x960 | 16.5 | 14.6 | 8.69 GB |
+| 0.58 | 1484x835 | 17.5, 17.4 | 16.0, 15.3 | 8.60 GB |
+| 0.5 | 1280x720 | 17.2, 18.6 | 15.3, 15.5 | 8.35 GB |
+
+The picture is softer at 0.5 and otherwise right (no black frames, no
+garbage). Before the embedded samplers' places (above) the same scale ran
+at 13-14 frames a second with the picture black for minutes, ~1,900 compute
+pipelines being made anew at ~1.3-1.4 s each. The frame is little held by
+its pixels: ray tracing (~13 ms) and the commands and barriers are.
 
 So the first minutes of a run can have those being made, and frames do not
 wait for them as they do on AMD:
