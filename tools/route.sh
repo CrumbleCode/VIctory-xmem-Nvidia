@@ -9,7 +9,9 @@
 #   tools/route.sh [VAR=value...]      (settings as for run.sh play)
 #
 # ROUTE=open: from a save in the open world instead (VICTORY_DATA_DIR=<a
-# data folder holding it>): four minutes standing, no keys.
+# data folder holding it>): four minutes standing, no keys. With
+# SAVES_FROM=<a fixed copy of the save folder> SAVES_TO=<that folder in the
+# data folder>, every run starts from the same save.
 # OUT=<folder> keeps the screenshots and the step log (default
 # local/route/<time>). The game is closed through its window at the end
 # (so the driver keeps its caches), and killed if it does not go.
@@ -80,6 +82,13 @@ if [ -n "$used" ] && [ "$used" -gt 2048 ]; then
   say "not started: $used MB of the card in use before the start (a run before this one did not let go of it; restart the machine)"
   exit 1
 fi
+# SAVES_FROM and SAVES_TO: the saves folder put back from a fixed copy before
+# the start. The title saves as it plays (the time of day moves on with
+# every run), and a route from a save must start from the same one.
+if [ -n "${SAVES_FROM:-}" ] && [ -n "${SAVES_TO:-}" ]; then
+  rsync -a --delete "$SAVES_FROM/" "$SAVES_TO/" || { say "not started: saves not put back"; exit 1; }
+  say "saves put back from $SAVES_FROM"
+fi
 # PLAY_CMD and LOG_DIR: another launcher, for comparison runs (its log the
 # newest file in LOG_DIR); the account picker's key is pressed here then.
 if [ -n "${PLAY_CMD:-}" ]; then
@@ -92,9 +101,13 @@ if [ -n "${PLAY_CMD:-}" ]; then
   done
   (for _ in $(seq 30); do sleep 10; in_world && break; python3 "$root/tools/press.py" --contains Return >/dev/null 2>&1; done 9>&- &)
 else
+  before=$(ls -t "$HOME/.local/share/victory-xmem/run"/play-*.log 2>/dev/null | head -1)
   (AUTO_ENTER=1 nohup "$root/run.sh" play "$@" >/dev/null 2>&1 9>&- &)
   sleep 8
   log=$(ls -t "$HOME/.local/share/victory-xmem/run"/play-*.log | head -1)
+  # run.sh refuses a second game (its guard matches any command line naming
+  # the game's run mode, a shell's included): no new log, no run.
+  if [ "$log" = "$before" ]; then say "not started: run.sh made no new log"; exit 1; fi
 fi
 say "log $log; settings: $*; available at start $(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo) MB"
 
