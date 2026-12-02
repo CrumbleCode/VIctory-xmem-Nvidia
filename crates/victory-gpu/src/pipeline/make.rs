@@ -44,6 +44,11 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// A compute pipeline a dispatch waited for to the end of the frame's
+    /// budget, still not made: later frames go on without it until it is
+    /// (NVIDIA's slow ones held every frame for 100 ms while seconds from
+    /// done, in runs the list of slow ones did not foresee).
+    waited_out: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -75,6 +80,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            waited_out: AtomicBool::new(false),
         }
     }
 
@@ -419,7 +425,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        // A compute pipeline a frame waited out once is not waited for
+        // again ([`ready_for_dispatch`]); draws wait as before.
+        if p.graphics.is_some() || !p.waited_out.load(Ordering::Relaxed) {
+            wait(p, crate::frame::current());
+        }
     }
     p.made.get()?.as_ref()
 }
@@ -452,7 +462,7 @@ pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Runs where a few of NVIDIA's ~600 slow compute pipelines were not made
     // before the world waited 8,000 times in four minutes and ran at 7 frames
     // a second; those where they were made ran at 15-18.
-    if super::library::slow_now(p.key()) {
+    if p.waited_out.load(Ordering::Relaxed) || super::library::slow_now(p.key()) {
         return None;
     }
     // The most a frame's dispatches wait for pipelines being made:
@@ -490,6 +500,12 @@ pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
         left
     };
     join(p, left);
+    if p.made.get().is_none() && !p.waited_out.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            shaders = ?p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+            "a dispatch's pipeline waited out: frames go on without it until made"
+        );
+    }
     let took = began.elapsed();
     let n = WAITED.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 64 || n.is_power_of_two() {
@@ -890,6 +906,12 @@ fn spawn_worker(screens_only: bool) -> bool {
                     // returns: `lost` does what follows for it.)
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
+                }
+                if p.waited_out.load(Ordering::Relaxed) {
+                    tracing::info!(
+                        shaders = ?p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+                        "a waited-out pipeline made"
+                    );
                 }
                 if p.was_slow.load(Ordering::Relaxed) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
