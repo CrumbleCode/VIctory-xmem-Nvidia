@@ -1236,10 +1236,96 @@ bound_now(Device *d)
    return v;
 }
 
+/* Where the title's bound pages live (card or RAM pools), the live pools by
+ * kind and the driver's own usage and budget per heap, every
+ * VICTORY_UM_RESIDENCY_LOG=<ms> (off unless set; a diagnostic only). After
+ * dfmbrollins/victory-linux-nvidia 8aa2e6c. Under um.lock. */
+static void
+residency_log(Device *d)
+{
+   static int64_t every = -1, said;
+   if (every < 0) {
+      const char *ms = getenv("VICTORY_UM_RESIDENCY_LOG");
+      every = ms ? (int64_t)strtoull(ms, NULL, 0) * 1000000ll : 0;
+   }
+   const int64_t t0 = now_ns();
+   if (!every || !d->table || t0 - said < every)
+      return;
+   said = t0;
+   const uint64_t pages = (um.space_end - um.space_start) / PAGE;
+   uint64_t bound[2] = {0, 0}, unknown = 0;
+   /* RAM-bound pages per 256 MiB of the title's space, for the regions line. */
+   enum { REGION_PAGES = (256ull << 20) / PAGE, REGIONS = 1024 };
+   static uint32_t ram_in[REGIONS];
+   memset(ram_in, 0, sizeof(ram_in));
+   uint32_t last_id = 0;
+   Pool *last = NULL;
+   for (uint64_t p = 0; p < pages; p++) {
+      const uint64_t entry = d->table[p];
+      if (!entry)
+         continue;
+      const uint32_t id = (uint32_t)(entry >> 32);
+      if (id != last_id) {
+         last = map_get(&um.ids, id);
+         last_id = id;
+      }
+      if (last) {
+         bound[last->card]++;
+         if (!last->card && p / REGION_PAGES < REGIONS)
+            ram_in[p / REGION_PAGES]++;
+      } else
+         unknown++;
+   }
+   char regions[4096] = "";
+   size_t rn = 0;
+   for (uint32_t r = 0; r < REGIONS && rn < sizeof(regions) - 48; r++)
+      if (ram_in[r] * PAGE >= (32ull << 20))
+         rn += snprintf(regions + rn, sizeof(regions) - rn, "%s%#llx:%llu", rn ? " " : "",
+                        (unsigned long long)(um.space_start + r * REGION_PAGES * PAGE),
+                        (unsigned long long)(ram_in[r] * PAGE >> 20));
+   uint64_t pools[2] = {0, 0}, count[2] = {0, 0};
+   for (size_t i = 0; i < um.ids.cap; i++)
+      if (um.ids.keys[i] != EMPTY && um.ids.keys[i] != TOMB) {
+         const Pool *pool = um.ids.values[i];
+         pools[pool->card] += pool->size;
+         count[pool->card]++;
+      }
+   const double scan_ms = (now_ns() - t0) / 1e6;
+   char heaps[512] = "";
+   Instance *inst = d->instance;
+   if (inst && inst->GetPhysicalDeviceMemoryProperties2) {
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+      VkPhysicalDeviceMemoryProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                                 .pNext = &budget};
+      inst->GetPhysicalDeviceMemoryProperties2(d->physical, &props);
+      size_t n = 0;
+      for (uint32_t h = 0; h < props.memoryProperties.memoryHeapCount && n < sizeof(heaps) - 64; h++)
+         n += snprintf(heaps + n, sizeof(heaps) - n, "%sheap %u%s %llu/%llu MiB", h ? ", " : "", h,
+                       (props.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? " (card)"
+                                                                                                        : "",
+                       (unsigned long long)(budget.heapUsage[h] >> 20),
+                       (unsigned long long)(budget.heapBudget[h] >> 20));
+   }
+   const time_t wall = time(NULL);
+   struct tm utc;
+   gmtime_r(&wall, &utc);
+   say(0,
+       "residency %02d:%02d:%02dZ: bound title pages in card pools %llu MiB, in RAM pools %llu MiB, unknown %llu; "
+       "live title pools card %llu MiB (%llu), RAM %llu MiB (%llu); driver usage/budget: %s; scan %.1f ms",
+       utc.tm_hour, utc.tm_min, utc.tm_sec, (unsigned long long)(bound[1] * PAGE >> 20),
+       (unsigned long long)(bound[0] * PAGE >> 20), (unsigned long long)unknown, (unsigned long long)(pools[1] >> 20),
+       (unsigned long long)count[1], (unsigned long long)(pools[0] >> 20), (unsigned long long)count[0], heaps,
+       scan_ms);
+   if (regions[0])
+      say(0, "residency: RAM-bound title pages by 256 MiB region (start:MiB, 32 MiB or more): %s", regions);
+}
+
 /* Shows the card what changed since the last submission: under um.lock. */
 static void
 flush(Device *d)
 {
+   residency_log(d);
    if (d->free_count)
       frees_collect(d);
    if (!d->dirty_count || !d->window_count || !d->table)
