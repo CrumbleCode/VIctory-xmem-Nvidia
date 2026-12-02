@@ -3,7 +3,8 @@ source "$(dirname "$(readlink -f "$0")")/env.sh"
 mode=$1; shift
 case "$mode" in
   shaders|warm|play) ;;
-  *) echo "usage: run.sh shaders|warm|play [VAR=value...]"; exit 1;;
+  doctor) exec "$root/tools/doctor.sh" "$@";;
+  *) echo "usage: run.sh doctor|shaders|warm|play [VAR=value...]"; exit 1;;
 esac
 if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
 if [ -z "${EXE:-}" ]; then
@@ -103,6 +104,12 @@ if [ ! -f /proc/self/fd/1 ] || { [ "$mode" = play ] && [ "${AUTO_ENTER:-0}" = 1 
   exec > >(tee "$log") 2>&1
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
+# What the machine lacks, in short (run.sh doctor: everything); it does not
+# stop the run.
+if [ "$mode" = play ]; then
+  "$root/tools/doctor.sh" --brief "$@" | sed 's/^/doctor: /'
+  [ "${PIPESTATUS[0]}" = 0 ] || echo "doctor: something above FAILs; run.sh doctor tells more"
+fi
 # AUTO_ENTER=1: Enter at the game's account picker once its menu has stayed
 # open a few seconds by its log (`tools/press.py`, X11; the keyboard goes back
 # to the window that had it).
