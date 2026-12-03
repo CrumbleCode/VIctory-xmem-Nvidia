@@ -38,8 +38,16 @@ use super::{
 /// wheel feed the title's native keyboard action bindings (`keyboard_events.rs`),
 /// while raw mouse motion drives frame-locked camera / map / menu / wheel.
 pub(super) fn native_input() -> bool {
-    static NATIVE: OnceLock<bool> = OnceLock::new();
-    *NATIVE.get_or_init(|| std::env::var_os("VICTORY_NATIVE_INPUT").is_none_or(|s| s != "0"))
+    // Unit tests use fake Sources and must not enter the real Win32 input path.
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static NATIVE: OnceLock<bool> = OnceLock::new();
+        *NATIVE.get_or_init(|| std::env::var_os("VICTORY_NATIVE_INPUT").is_none_or(|s| s != "0"))
+    }
 }
 
 pub(super) fn enabled() -> bool {
