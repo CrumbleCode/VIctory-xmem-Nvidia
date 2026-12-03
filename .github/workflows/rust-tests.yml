@@ -25,7 +25,7 @@ concurrency:
 jobs:
   victory-hle:
     name: cargo test -p victory-hle
-    runs-on: ubuntu-24.04
+    runs-on: windows-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
