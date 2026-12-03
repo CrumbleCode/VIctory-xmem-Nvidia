@@ -2531,8 +2531,11 @@ impl HostHeap {
                 && super::noneutral::on()
                 && super::noneutral::shows(own, index, key, self.kept_now(index).as_ref());
             if tiny {
-                super::noneutral::COUNTS.kept.fetch_add(1, Relaxed);
+                super::noneutral::held_again(own, index, handle, key);
             } else if shown == 0 || !kept {
+                if shown == 0 && super::noneutral::on() {
+                    super::noneutral::left(own, index, false);
+                }
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
@@ -2671,6 +2674,9 @@ impl HostHeap {
                 self.put(f.index);
                 #[cfg(feature = "diagnostics")]
                 let was = shown;
+                if shown == 0 && super::noneutral::on() {
+                    super::noneutral::left(std::ptr::from_ref(self) as usize, f.index, true);
+                }
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
@@ -3111,9 +3117,22 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             note_before(w.index, 0, "tiny copy");
             self.put(w.index);
-            noneutral::showing(own, w.index, w.key, &m.tiny);
+            noneutral::showing(own, w.index, w.key, &m.tiny, m.digest);
             self.keep(w.index, Some(m.tiny));
             COUNTS.shown.fetch_add(1, Relaxed);
+            if w.refresh {
+                COUNTS.refreshed.fetch_add(1, Relaxed);
+            }
+            noneutral::trace(
+                own,
+                w.index,
+                if w.refresh {
+                    "a new tiny copy, its texture's bytes changed"
+                } else {
+                    "tiny copy"
+                },
+                w.key,
+            );
         }
         noneutral::frame_done(began.elapsed().as_nanos() as u64);
     }
