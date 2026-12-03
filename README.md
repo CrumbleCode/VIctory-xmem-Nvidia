@@ -1,4 +1,4 @@
-# VIctory xmem for NVIDIA
+# VIctory xmem for NVIDIA fork by Lukibubi with gui and deb package and some additional debugging tools
 
 [VIctory](https://github.com/Marvisak/VIctory) on Linux with an NVIDIA RTX
 card, built on [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem). The
