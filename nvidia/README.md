@@ -282,6 +282,51 @@ the first minute (pool 1,536 MB, two runs); a pool of 2,560 MB did that too
 (two runs, 17-21 frames a second, 0.5 GB more of the card), but has not been
 run for an hour yet, so 1,536 stays the default.
 
+### Tiny copies instead of grey (`VICTORY_NO_NEUTRAL=1`, opt-in)
+
+The neutral texture is grey 0x80, which lit surfaces turn white: grey faces,
+arms and shirts while their textures wait for room. With
+`VICTORY_NO_NEUTRAL=1` such a slot shows, from a frame later, a tiny copy
+of its own texture: its level of at most 16 texels a side, detiled on the
+CPU from title memory. That is the right colours at low detail, until the
+texture itself is shown. The idea and the format and view checks are
+Darner's `noneutral.rs` (which they also keep off by default; their notes
+give no reason beyond a start-up device loss with a stand-in view in a
+typeless format, which the checks here prevent). It is fitted to this host:
+
+- Darner writes each tiny copy into a texture in CPU-written memory. Through
+  vkd3d-proton on NVIDIA such a texture takes 3.5-5.3 ms to make (one on the
+  card: 1-5 us), and its bytes reach the card only by a copy at the next
+  submission. Here a tiny copy is a texture on the card, filled by one copy
+  list a frame on a copy queue of its own. It goes into its slot only once
+  that queue's fence says the copy has run, because lists still running read
+  the slot by index.
+- They are made on a thread of their own, at most 64 a frame and for at most
+  2 ms of CPU time a frame. The thread that records the frame's lists only
+  takes the asks and writes the finished slots.
+- A texture without a level that small (one level only: 1024x1024 or
+  screen-sized) gets none. Reading its whole level took 20-44 ms.
+- Memory is read a frame after the slot was given the neutral texture, not
+  while the title may still be writing it.
+
+QUICK street runs (620.73, 2026-12-03): off, on, and on again after the
+recording thread stopped waiting for the copy thread's lock (it had waited
+up to 20 ms in a frame; then 2.4-4.7 ms at most):
+
+| | off | on | on, last build |
+| --- | --- | --- | --- |
+| fps at the 4 shots | 21.8 / 19.2 / 17.1 / 16.8 | 21.5 / 19.0 / 17.0 / 16.0 | 22.9 / 22.0 / 18.5 / 19.1 |
+| frames of 80 ms or more in the world | 65 | 68 | 45 |
+| slots given a tiny copy instead of grey | - | 18,096 | 17,960 |
+
+On its thread one tiny copy took 36-42 us on average (p50 at most 4 us,
+p99 at most 32 us). No view was refused, the pictures were clean, and the
+kernel log was clean. A line
+in the log every 600 frames (`no neutral:`) says what was done and what it
+cost.
+
+Off by default until an hour-long run.
+
 `run.sh` turns the title's ray tracing structure builder on; its structures
 are built in title memory (`VICTORY_BVH_IN_PLACE=1`), and the memory panel's
 "RT" is render targets.
@@ -386,6 +431,7 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_UM_SAMPLER_PLACES=<file>` | The embedded samplers listed there get the same places in NVIDIA's sampler range every run (set by `run.sh` on NVIDIA to `local/sampler-places.txt`; empty: not) |
 | `VICTORY_NV_GOLDEN=1` | Put `local/nvidia-shaders-golden` back over NVIDIA's play cache before each release play run (off by default) |
 | `VICTORY_HELD_NEUTRAL=0` | A texture slot held back for want of room on the card shows what it showed (default: the neutral texture, so decals are not drawn black meanwhile) |
+| `VICTORY_NO_NEUTRAL=1` | A slot that shows the neutral texture shows a tiny copy of its own texture instead (its level of at most 16 texels a side, detiled on the CPU, copied to the card), from a frame later until the texture itself is shown (off by default; after Darner's `noneutral.rs`; see "Tiny copies instead of grey") |
 | `VICTORY_VRAM_BUDGET_MB=9216` | A ceiling on the card's budget everything sized from it works to |
 | `VICTORY_UM_RESIDENCY_LOG=<ms>` | Every `<ms>`: how much title memory the card sees in card pools and in RAM pools, the live pools of each kind, the driver's use and budget of each heap, and the RAM-bound pages by 256 MiB of the title's space (after dfmbrollins/victory-linux-nvidia 8aa2e6c). Street route, RT on: 3.7 GB in card pools, 11.1 GB in RAM pools, card heap 8.6 of 10.1 GB; the card reads ~2.2 GB/s over PCIe with RT on or off |
 | `VICTORY_UM_PIPEDUMP=<dir>` | The layer writes each pipeline request (its parts hashed) and each device to `<dir>`, to compare two runs |

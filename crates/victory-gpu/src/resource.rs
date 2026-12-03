@@ -3459,6 +3459,40 @@ pub(crate) fn title_texture(
     Some((plane.layout.clone(), r.data() as usize, t.size as usize))
 }
 
+/// The view words of texture `this`'s own view (format, SRV dimension, a
+/// zero mapping, first level, levels, first slice and slices), as the title's
+/// views are kept (`crate::descriptor::View`), for a view written without a
+/// description; `None` for a buffer.
+#[cfg(windows)]
+pub(crate) fn own_view_words(this: This) -> Option<[u32; 10]> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    let slices = u32::from(d.depth_or_array_size.max(1));
+    let samples = d.sample_count > 1;
+    // SRV dimensions: 1D 2, 1D array 3, 2D 4, 2D array 5, 2D multisampled
+    // 6 and its array 7, 3D 8.
+    let dimension = match d.dimension {
+        2 if slices > 1 => 3,
+        2 => 2,
+        3 if samples && slices > 1 => 7,
+        3 if samples => 6,
+        3 if slices > 1 => 5,
+        3 => 4,
+        TEXTURE_3D => 8,
+        _ => return None,
+    };
+    // (Only arrays have slices there: other dimensions keep a plane or a
+    // clamp in those words.)
+    let array = if matches!(dimension, 3 | 5 | 7) {
+        slices
+    } else {
+        0
+    };
+    Some([d.format, dimension, 0, 0, 0, u32::MAX, 0, array, 0, 0])
+}
+
 /// The bytes of title memory a texture with the resource description
 /// `desc` (as words) takes where the title placed it; `None` for a buffer
 /// and for a description without a size.
