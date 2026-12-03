@@ -447,6 +447,7 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 mod tape {
     use super::{DEVICES, FALLBACK, KeyState, PadState, Value};
     use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     /// What one device gives: nothing, a pad, keys held.
@@ -669,6 +670,9 @@ mod tape {
     }
 
     static MODE: Mutex<Option<Mode>> = Mutex::new(None);
+    /// Once the environment has been checked and no tape is configured, all
+    /// callers can take the ordinary input path without touching MODE.
+    static OFF: AtomicBool = AtomicBool::new(false);
 
     fn open() -> Mode {
         if let Some(path) = std::env::var_os("VICTORY_INPUT_REPLAY").filter(|v| !v.is_empty()) {
@@ -729,8 +733,20 @@ mod tape {
     }
 
     fn with<T>(f: impl FnOnce(&mut Mode, u64) -> T, off: T) -> T {
+        // This is the normal case: avoid taking the global input-tape mutex
+        // on every poll and mouse packet when recording/replay are disabled.
+        if OFF.load(Ordering::Acquire) {
+            return off;
+        }
+
         let mut mode = MODE.lock().unwrap_or_else(|e| e.into_inner());
-        let mode = mode.get_or_insert_with(open);
+        let mode = mode.get_or_insert_with(|| {
+            let opened = open();
+            if matches!(&opened, Mode::Off) {
+                OFF.store(true, Ordering::Release);
+            }
+            opened
+        });
         if matches!(mode, Mode::Off) {
             return off;
         }
