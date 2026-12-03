@@ -1,0 +1,67 @@
+name: NVIDIA Vulkan layer build
+
+on:
+  push:
+    paths:
+      - "nvidia/um-layer/**"
+      - "nvidia/README.md"
+      - ".github/workflows/nvidia-layer.yml"
+  pull_request:
+    paths:
+      - "nvidia/um-layer/**"
+      - "nvidia/README.md"
+      - ".github/workflows/nvidia-layer.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-layer:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git glslang-tools libvulkan-dev
+
+      - name: Fetch the pinned Vulkan headers used by the project
+        run: |
+          mkdir -p deps
+          git init deps/vkd3d
+          git -C deps/vkd3d remote add origin https://github.com/HansKristian-Work/vkd3d-proton
+          git -C deps/vkd3d fetch --depth 1 origin 71cae091b06571e51446cf2a937f0b04c237c04d
+          git -C deps/vkd3d checkout --detach FETCH_HEAD
+          git -C deps/vkd3d submodule update --init --depth 1 khronos/Vulkan-Headers
+
+      - name: Build NVIDIA Vulkan layer and helper
+        run: |
+          set -euxo pipefail
+          out="$PWD/deps/um-layer"
+          src="$PWD/nvidia/um-layer"
+          mkdir -p "$out"
+
+          glslangValidator -V -S comp --target-env vulkan1.3 --vn place_spv \
+            -o "$out/sampler_place.h" "$src/sampler_place.comp.txt"
+
+          cc -shared -fPIC -O2 -g -Wall -fvisibility=hidden \
+            -I"$PWD/deps/vkd3d/khronos/Vulkan-Headers/include" \
+            -I"$out" -o "$out/libvictory_um.so" "$src/um_layer.c" -lpthread
+
+          cc -O2 -Wall \
+            -I"$PWD/deps/vkd3d/khronos/Vulkan-Headers/include" \
+            -o "$out/vkprobe" "$src/vkprobe.c" -ldl
+
+          cc -O2 -Wall \
+            -I"$PWD/deps/vkd3d/khronos/Vulkan-Headers/include" \
+            -o "$out/test_layer" "$src/test_layer.c" -lvulkan
+
+      - name: Verify build artifacts
+        run: |
+          test -s deps/um-layer/libvictory_um.so
+          test -x deps/um-layer/vkprobe
+          test -x deps/um-layer/test_layer
