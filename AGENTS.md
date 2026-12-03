@@ -80,3 +80,18 @@ Prefer periodic aggregate reporting over per-submit logging. Make logging config
 - Read the root `README.md` and `nvidia/README.md`.
 - Confirmed `nvidia/um-layer/` is the NVIDIA Vulkan-layer implementation area.
 - Group 1.1 source inspection, instrumentation, build, tests, and measurements are still pending.
+
+### 2026-12-03 — post-merge Group 1.1 source inspection
+
+- Re-read the current `main` versions of `nvidia/README.md`, `nvidia/um-layer/um_layer.c`, and this handoff file after the user's merge.
+- The layer already intercepts both `vkQueueSubmit` and `vkQueueSubmit2` (including the `vkQueueSubmit2KHR` alias) through its device-proc-address dispatch.
+- The existing submit wrappers are synchronization plumbing for the layer's sparse-memory binds, not Group 1.1 performance instrumentation. They do not currently expose the planned application-vs-downstream submit counts, command-buffer/wait/signal counts, or CPU submit-duration aggregates.
+- Important distinction in current implementation:
+  - With a layer-owned bind queue active, `layer_QueueSubmit2` flushes pending binds and appends the layer's timeline semaphore wait to the first submit info (when needed) and its completion signal to the last submit info, then makes one downstream `QueueSubmit2` call.
+  - With a layer-owned bind queue active, legacy `layer_QueueSubmit` may make a separate downstream wait-only submit before the application's submit (when pending binds exist), forwards the application's submit, and makes a separate signal-only submit afterwards. Thus the legacy path can create up to two extra downstream submit calls per intercepted application call. This is a key reason Group 1.1 must distinguish app calls from driver-facing calls.
+  - The layer also sends sparse bind operations via `QueueBindSparse` on its own queue; these are not `vkQueueSubmit` calls and should be counted separately if relevant.
+- Existing layer telemetry already counts submissions that encountered unfinished binds and reports bind/flush-related timing, but it does not measure CPU time spent inside the submit wrappers or the detailed submit payload requested for Group 1.1.
+- Existing optional features/settings in `nvidia/README.md` are mostly unrelated to command-submit overhead. `VICTORY_UM_PIPEBIN=<dir>` enables the optional pipeline-binary path only when set and supported; `VICTORY_UM_PIPEDUMP`/`PIPECHECK` are diagnostics. `VICTORY_UM_LOG` controls existing layer reporting (default level 1 in source). Shader/pipeline translation switches such as `VICTORY_HALVES_SYNC` and `VICTORY_WAVE_FORM` are separate from queue submission.
+- The README reports the layer's test coverage on driver 620.73.04 (RTX 4070) with zero failures; this is a layer test statement, not proof of full game-performance validation on every 620 GPU/driver combination.
+- Conclusion: the merge has not made Group 1.1 redundant. The key submit wrappers already exist, and their different legacy-vs-submit2 forwarding behavior gives us a concrete, minimal instrumentation target. No source code was changed as part of this inspection; only this handoff log is updated.
+- Next: inspect the full logging/counter lifecycle and locking/reporting paths, then propose a measurement-only patch. Preserve the existing submit and bind synchronization behavior exactly.
