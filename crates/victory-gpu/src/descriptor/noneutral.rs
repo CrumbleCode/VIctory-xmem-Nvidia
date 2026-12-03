@@ -103,6 +103,19 @@ const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 const SLOW_NS: u64 = 10_000_000;
 /// The most slots waiting for a tiny copy at once.
 const MOST_WANTED: usize = 1 << 14;
+/// A tiny copy of all zeros is not shown (an all-zero BC1 block is opaque
+/// black: black road markings and faces for a frame or more, where the
+/// neutral texture was gray); its slot asks again this many frames later,
+/// at most [`ZERO_TRIES`] times, and stays neutral meanwhile.
+const ZERO_RETRY_FRAMES: u64 = 30;
+const ZERO_TRIES: u8 = 8;
+/// A slot that goes on showing its tiny copy when held again has the
+/// texture's bytes read again at most this often, and a new tiny copy if
+/// they changed (streamed in since).
+const REFRESH_FRAMES: u64 = 60;
+/// The most tiny copies put in their slots in one frame (the rest the next):
+/// a bound on the recording thread's time here.
+const MOST_SHOWN_PER_FRAME: usize = 256;
 
 /// What was done since the start.
 pub(crate) struct Counters {
@@ -139,6 +152,17 @@ pub(crate) struct Counters {
     pub(crate) put_back: AtomicU64,
     /// Stand-in views D3D12 would refuse, not written.
     pub(crate) refused_views: AtomicU64,
+    /// Tiny copies of all zeros not shown, and the asks made again for them.
+    pub(crate) zeros_held: AtomicU64,
+    pub(crate) zeros_again: AtomicU64,
+    /// Reads again of a tiny copy's texture, and of those the ones whose
+    /// bytes had changed (a new tiny copy).
+    pub(crate) refresh_checks: AtomicU64,
+    pub(crate) refreshed: AtomicU64,
+    /// Slots that showed a tiny copy and then the neutral texture (written
+    /// again with another texture), or the texture itself.
+    pub(crate) tiny_to_neutral: AtomicU64,
+    pub(crate) tiny_to_texture: AtomicU64,
 }
 
 pub(crate) static COUNTS: Counters = Counters {
@@ -159,6 +183,12 @@ pub(crate) static COUNTS: Counters = Counters {
     by_time: [const { AtomicU64::new(0) }; 24],
     put_back: AtomicU64::new(0),
     refused_views: AtomicU64::new(0),
+    zeros_held: AtomicU64::new(0),
+    zeros_again: AtomicU64::new(0),
+    refresh_checks: AtomicU64::new(0),
+    refreshed: AtomicU64::new(0),
+    tiny_to_neutral: AtomicU64::new(0),
+    tiny_to_texture: AtomicU64::new(0),
 };
 
 /// A slot given the neutral texture, to be made a tiny copy for from frame
@@ -170,6 +200,11 @@ pub(crate) struct Want {
     pub(crate) handle: u64,
     pub(crate) key: u64,
     pub(crate) frame: u64,
+    /// Asks made again after a tiny copy of all zeros.
+    pub(crate) tries: u8,
+    /// A read again of a tiny copy shown now: a new one only if its bytes
+    /// changed.
+    pub(crate) refresh: bool,
 }
 
 /// A tiny copy made, for slot `want.index`, shown when the copy of value
@@ -181,14 +216,24 @@ pub(crate) struct Made {
     pub(crate) dimension: u32,
     pub(crate) format: u32,
     pub(crate) mapping: u32,
+    /// Of the bytes it holds.
+    pub(crate) digest: u64,
 }
 
 static WANTED: Mutex<Vec<Want>> = Mutex::new(Vec::new());
 static MADE: Mutex<Vec<Made>> = Mutex::new(Vec::new());
-/// Slots that show a tiny copy now: heap and slot, the record it is of and
-/// the texture (its address).
-static SHOWING: Mutex<Option<std::collections::HashMap<(usize, u32), (u64, usize)>>> =
-    Mutex::new(None);
+/// A slot showing a tiny copy: the record it is of, the texture (its
+/// address), the digest of its bytes and the frame they were last read.
+#[derive(Clone, Copy)]
+struct Shown {
+    key: u64,
+    raw: usize,
+    digest: u64,
+    read: u64,
+}
+
+/// Slots that show a tiny copy now, by heap and slot.
+static SHOWING: Mutex<Option<std::collections::HashMap<(usize, u32), Shown>>> = Mutex::new(None);
 
 /// Slot `index` of heap `heap` was given the neutral texture for the record
 /// `key` at `handle`: a tiny copy is made of it from the next frame on.
@@ -206,7 +251,99 @@ pub(crate) fn want(heap: usize, index: u32, handle: u64, key: u64) {
         handle,
         key,
         frame,
+        tries: 0,
+        refresh: false,
     });
+    drop(wanted);
+    trace(heap, index, "neutral, a tiny copy asked for", key);
+}
+
+/// Slot `index` of heap `heap` goes on showing its tiny copy for record
+/// `key` (held again): its texture's bytes are read again if they were
+/// not for [`REFRESH_FRAMES`], and a new tiny copy shown if they changed.
+pub(crate) fn held_again(heap: usize, index: u32, handle: u64, key: u64) {
+    COUNTS.kept.fetch_add(1, Relaxed);
+    let frame = crate::frame::current();
+    let due = SHOWING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.get_mut(&(heap, index)))
+        .is_some_and(|s| {
+            let due = s.key == key && frame.saturating_sub(s.read) >= REFRESH_FRAMES;
+            if due {
+                s.read = frame;
+            }
+            due
+        });
+    if !due {
+        return;
+    }
+    let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    if wanted.len() < MOST_WANTED {
+        wanted.push(Want {
+            heap,
+            index,
+            handle,
+            key,
+            frame,
+            tries: 0,
+            refresh: true,
+        });
+    }
+}
+
+/// Slot `index` of heap `heap` no longer shows its tiny copy, if it did:
+/// it shows the neutral texture (`texture` false) or the texture itself.
+pub(crate) fn left(heap: usize, index: u32, texture: bool) {
+    let was = SHOWING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.remove(&(heap, index)));
+    if let Some(s) = was {
+        if texture {
+            COUNTS.tiny_to_texture.fetch_add(1, Relaxed);
+            trace(heap, index, "the texture itself, after its tiny copy", s.key);
+        } else {
+            COUNTS.tiny_to_neutral.fetch_add(1, Relaxed);
+            trace(heap, index, "neutral again, after a tiny copy", s.key);
+        }
+    }
+}
+
+/// `VICTORY_NN_TRACE=<n>`: the log tells every change of what up to `n`
+/// slots show (of those given the neutral texture, one slot in 61), from
+/// the neutral texture on: the order of neutral, tiny copy and texture.
+pub(crate) fn trace(heap: usize, index: u32, what: &str, key: u64) {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_NN_TRACE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    });
+    if most == 0 {
+        return;
+    }
+    static SLOTS: Mutex<Option<std::collections::HashSet<(usize, u32)>>> = Mutex::new(None);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = slots.get_or_insert_with(Default::default);
+        if !slots.contains(&(heap, index)) {
+            if slots.len() >= most || !index.is_multiple_of(61) || !what.starts_with("neutral, ") {
+                return;
+            }
+            slots.insert((heap, index));
+        }
+    }
+    if LINES.fetch_add(1, Relaxed) < most as u64 * 40 {
+        tracing::info!(
+            "no neutral trace: slot {index} frame {}: {what} (record {key:#x})",
+            crate::frame::current()
+        );
+    }
 }
 
 /// The asks of heap `heap` from before `frame`, at most [`MOST_PER_FRAME`];
@@ -231,21 +368,53 @@ pub(crate) fn ready(heap: usize) -> Vec<Made> {
         return Vec::new();
     }
     let done = Copier::done();
-    let (ready, wait): (Vec<Made>, Vec<Made>) = made
-        .drain(..)
-        .partition(|m| m.want.heap == heap && m.after <= done);
-    *made = wait;
+    let mut ready = Vec::new();
+    made.retain(|m| {
+        let take = m.want.heap == heap && m.after <= done && ready.len() < MOST_SHOWN_PER_FRAME;
+        if take {
+            ready.push(Made {
+                want: m.want,
+                after: m.after,
+                tiny: m.tiny.clone(),
+                dimension: m.dimension,
+                format: m.format,
+                mapping: m.mapping,
+                digest: m.digest,
+            });
+        }
+        !take
+    });
     ready
 }
 
 /// Slot `index` of heap `heap` shows `tiny`, the tiny copy for record `key`.
-pub(crate) fn showing(heap: usize, index: u32, key: u64, tiny: &ID3D12Resource) {
+pub(crate) fn showing(heap: usize, index: u32, key: u64, tiny: &ID3D12Resource, digest: u64) {
     use windows::core::Interface;
     SHOWING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
-        .insert((heap, index), (key, tiny.as_raw() as usize));
+        .insert(
+            (heap, index),
+            Shown {
+                key,
+                raw: tiny.as_raw() as usize,
+                digest,
+                read: crate::frame::current(),
+            },
+        );
+}
+
+/// The digest of the bytes of the tiny copy slot `index` of heap `heap`
+/// shows for record `key`, if it shows one.
+fn shown_digest(heap: usize, index: u32, key: u64) -> Option<u64> {
+    SHOWING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&(heap, index)))
+        .filter(|s| s.key == key)
+        .map(|s| s.digest)
 }
 
 /// Whether slot `index` of heap `heap` shows the tiny copy for record `key`,
@@ -260,7 +429,7 @@ pub(crate) fn shows(heap: usize, index: u32, key: u64, kept: Option<&ID3D12Resou
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|m| m.get(&(heap, index)))
-        .is_some_and(|&(k, raw)| k == key && raw == kept.as_raw() as usize)
+        .is_some_and(|s| s.key == key && s.raw == kept.as_raw() as usize)
 }
 
 /// After a frame's pass: its CPU time, and the line every 600 frames.
@@ -303,7 +472,7 @@ fn report() {
         .map(|(n, name)| format!("{name} {}", n.load(Relaxed)))
         .collect();
     tracing::info!(
-        "no neutral: {} tiny copies shown ({} dropped, {} kept when held again); {} made, {} the same bytes again, {} of zeros; asked {} ({} no longer wanted, {} not taken); none: {}; CPU on its thread {:.0} us each, p50 <= {} us, p99 <= {} us; since the last line longest {:.0} us, most a frame's batch {:.0} us, most on the recording thread in a frame {:.0} us; {} views refused; {} asks put back for the next frame",
+        "no neutral: {} tiny copies shown ({} dropped, {} kept when held again); {} made, {} the same bytes again, {} of zeros; asked {} ({} no longer wanted, {} not taken); none: {}; CPU on its thread {:.0} us each, p50 <= {} us, p99 <= {} us; since the last line longest {:.0} us, most a frame's batch {:.0} us, most on the recording thread in a frame {:.0} us; {} views refused; {} asks put back for the next frame; {} of zeros not shown ({} asked again), {} read again ({} changed: a new tiny copy); after a tiny copy {} neutral again, {} the texture itself",
         c.shown.load(Relaxed),
         c.dropped.load(Relaxed),
         c.kept.load(Relaxed),
@@ -326,6 +495,12 @@ fn report() {
         c.frame_most_ns.swap(0, Relaxed) as f64 / 1e3,
         c.refused_views.load(Relaxed),
         c.put_back.load(Relaxed),
+        c.zeros_held.load(Relaxed),
+        c.zeros_again.load(Relaxed),
+        c.refresh_checks.load(Relaxed),
+        c.refreshed.load(Relaxed),
+        c.tiny_to_neutral.load(Relaxed),
+        c.tiny_to_texture.load(Relaxed),
     );
 }
 
@@ -515,6 +690,8 @@ pub(crate) struct Bytes {
     pub(crate) linear: Vec<u8>,
     pub(crate) row: usize,
     pub(crate) plane: usize,
+    /// All of them zero (not streamed in yet, or black): not shown.
+    pub(crate) zeros: bool,
 }
 
 /// Hands one frame's asks (each a slot's ask and the view it shows) to
@@ -559,6 +736,7 @@ pub(crate) fn make_all(device: &ID3D12Device, asked: Vec<(Want, View)>) {
     let began = std::time::Instant::now();
     let mut new: Vec<(Want, [u32; 10], Bytes)> = Vec::new();
     let mut done: Vec<Made> = Vec::new();
+    let mut again: Vec<Want> = Vec::new();
     let mut asked = asked.into_iter();
     while let Some((want, view)) = asked.next() {
         if began.elapsed() > FRAME_BUDGET {
@@ -571,6 +749,24 @@ pub(crate) fn make_all(device: &ID3D12Device, asked: Vec<(Want, View)>) {
         }
         let one = std::time::Instant::now();
         match read(device, &view) {
+            Ok((_, bytes)) if bytes.zeros => {
+                // Not shown: the slot stays neutral, and asks again later.
+                COUNTS.zeros_held.fetch_add(1, Relaxed);
+                trace(want.heap, want.index, "tiny copy of zeros, not shown", want.key);
+                if !want.refresh && want.tries < ZERO_TRIES {
+                    COUNTS.zeros_again.fetch_add(1, Relaxed);
+                    again.push(Want {
+                        frame: crate::frame::current() + ZERO_RETRY_FRAMES,
+                        tries: want.tries + 1,
+                        ..want
+                    });
+                }
+            }
+            Ok((_, bytes))
+                if want.refresh && {
+                    COUNTS.refresh_checks.fetch_add(1, Relaxed);
+                    shown_digest(want.heap, want.index, want.key) == Some(bytes.digest)
+                } => {}
             Ok((words, bytes)) => {
                 let cached = {
                     let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -583,7 +779,7 @@ pub(crate) fn make_all(device: &ID3D12Device, asked: Vec<(Want, View)>) {
                 match cached {
                     Some((tiny, after)) => {
                         COUNTS.cached.fetch_add(1, Relaxed);
-                        done.push(Made::of(want, tiny, after, &words));
+                        done.push(Made::of(want, tiny, after, &words, bytes.digest));
                     }
                     None => new.push((want, words, bytes)),
                 }
@@ -632,7 +828,7 @@ pub(crate) fn make_all(device: &ID3D12Device, asked: Vec<(Want, View)>) {
                             }
                         }
                     }
-                    done.push(Made::of(want, tiny, after, &words));
+                    done.push(Made::of(want, tiny, after, &words, bytes.digest));
                 }
             }
             None => {
@@ -645,6 +841,11 @@ pub(crate) fn make_all(device: &ID3D12Device, asked: Vec<(Want, View)>) {
     COUNTS.batch_most_ns.fetch_max(ns, Relaxed);
     if !done.is_empty() {
         MADE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
+    }
+    if !again.is_empty() {
+        let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+        let room = MOST_WANTED.saturating_sub(wanted.len());
+        wanted.extend(again.into_iter().take(room));
     }
 }
 
@@ -674,7 +875,7 @@ fn about(view: &View) -> String {
 }
 
 impl Made {
-    fn of(want: Want, tiny: ID3D12Resource, after: u64, words: &[u32; 10]) -> Made {
+    fn of(want: Want, tiny: ID3D12Resource, after: u64, words: &[u32; 10], digest: u64) -> Made {
         Made {
             want,
             after,
@@ -682,6 +883,7 @@ impl Made {
             dimension: words[1],
             format: crate::resource::pc_format(words[0]),
             mapping: words[2],
+            digest,
         }
     }
 }
@@ -804,9 +1006,9 @@ fn read(device: &ID3D12Device, view: &View) -> Result<([u32; 10], Bytes), NoTiny
                 && crate::host::read_into(at, bytes)
         })?
     };
-    if linear.iter().all(|&b| b == 0) {
-        // Not streamed in yet, or black: zeros are what the texture holds
-        // now, and what the console reads.
+    // Not streamed in yet, or black: zeros are what the texture holds now.
+    let zeros = linear.iter().all(|&b| b == 0);
+    if zeros {
         COUNTS.zeros.fetch_add(1, Relaxed);
     }
     let digest = {
@@ -826,6 +1028,7 @@ fn read(device: &ID3D12Device, view: &View) -> Result<([u32; 10], Bytes), NoTiny
         linear,
         row,
         plane,
+        zeros,
     };
     Ok((words, bytes))
 }
@@ -1465,6 +1668,8 @@ mod tests {
                     handle: 1,
                     key: 2,
                     frame: now,
+                    tries: 0,
+                    refresh: false,
                 });
             }
             wanted.push(Want {
@@ -1473,12 +1678,64 @@ mod tests {
                 handle: 1,
                 key: 2,
                 frame: now,
+                tries: 0,
+                refresh: false,
             });
         }
         assert!(wanted_before(heap, now).is_empty());
         assert_eq!(wanted_before(heap, now + 1).len(), MOST_PER_FRAME);
         assert_eq!(wanted_before(heap, now + 1).len(), 3);
         assert_eq!(wanted_before(heap + 1, now + 1).len(), 1);
+    }
+
+    /// A slot held again with its tiny copy has its bytes read again only
+    /// once [`REFRESH_FRAMES`] went by; leaving a tiny copy counts once.
+    #[test]
+    fn tiny_copies_are_read_again_when_due_and_left_once() {
+        let heap = 0x7e57_0000;
+        let now = crate::frame::current();
+        let refreshes = || {
+            WANTED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|w| w.heap == heap && w.refresh)
+                .count()
+        };
+        let set = |read| {
+            SHOWING
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert(
+                    (heap, 7),
+                    Shown {
+                        key: 9,
+                        raw: 1,
+                        digest: 5,
+                        read,
+                    },
+                );
+        };
+        set(now);
+        held_again(heap, 7, 1, 9);
+        assert_eq!(refreshes(), 0);
+        if now >= REFRESH_FRAMES {
+            set(now - REFRESH_FRAMES);
+            held_again(heap, 7, 1, 8);
+            assert_eq!(refreshes(), 0, "another record");
+            held_again(heap, 7, 1, 9);
+            assert_eq!(refreshes(), 1);
+            held_again(heap, 7, 1, 9);
+            assert_eq!(refreshes(), 1, "read again just now");
+        }
+        assert_eq!(shown_digest(heap, 7, 9), Some(5));
+        let before = COUNTS.tiny_to_texture.load(Relaxed);
+        left(heap, 7, true);
+        left(heap, 7, true);
+        assert_eq!(COUNTS.tiny_to_texture.load(Relaxed), before + 1);
+        assert_eq!(shown_digest(heap, 7, 9), None);
+        WANTED.lock().unwrap().retain(|w| w.heap != heap);
     }
 
     #[test]
@@ -1626,6 +1883,7 @@ mod tests {
                     .collect(),
                 row,
                 plane,
+                zeros: false,
             };
         // 16x16 BC1 (4x4 blocks of 8 bytes), 8x8 RGBA8 of 2 slices, a 4x4x4
         // RGBA8 volume.
