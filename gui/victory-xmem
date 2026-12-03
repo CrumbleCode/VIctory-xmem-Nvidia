@@ -83,6 +83,30 @@ def update_run_conf(path: Path, values: dict[str, str]) -> None:
     temporary.replace(path)
 
 
+def discover_proton_versions() -> list[tuple[str, str]]:
+    """Mirror env.sh's Proton search locations and keep only usable installs."""
+    home = Path.home()
+    candidates: list[Path] = [
+        Path("/usr/share/steam/compatibilitytools.d/proton-cachyos-slr"),
+    ]
+    candidates.extend(sorted((home / ".local/share/Steam/compatibilitytools.d").glob("GE-Proton*")))
+    candidates.append(home / ".local/share/Steam/steamapps/common/Proton - Experimental")
+    candidates.extend(sorted((home / ".local/share/Steam/steamapps/common").glob("Proton*")))
+
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for path in candidates:
+        try:
+            resolved = str(path.resolve(strict=True))
+        except OSError:
+            continue
+        if resolved in seen or not (Path(resolved) / "files/bin/wine").is_file():
+            continue
+        seen.add(resolved)
+        found.append((path.name, resolved))
+    return found
+
+
 def read_run_conf(path: Path) -> dict[str, str]:
     result: dict[str, str] = {}
     if not path.exists():
@@ -208,9 +232,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.game_entry = Gtk.Entry()
         self.game_entry.set_placeholder_text(_("/path/to/game dump"))
         page.append(self.field(_("Game dump folder (GAME)"), self.game_entry, self.browse_game))
-        self.proton_entry = Gtk.Entry()
-        self.proton_entry.set_placeholder_text(_("/path/to/Proton"))
-        page.append(self.field(_("Proton folder (optional)"), self.proton_entry, self.browse_proton))
+        self.proton_options: list[str] = [""]
+        self.proton_dropdown = Gtk.DropDown.new_from_strings([_("Automatic (env.sh)")])
+        page.append(self.field(_("Proton version"), self.proton_dropdown))
+        self.refresh_proton_options()
 
         page.append(self.section_title(_("Diagnostics")))
         self.log_level = Gtk.DropDown.new_from_strings([
@@ -281,9 +306,26 @@ class MainWindow(Adw.ApplicationWindow):
         if self.project.is_dir():
             settings = read_run_conf(self.project / "run.conf")
             self.game_entry.set_text(settings.get("GAME", ""))
-            self.proton_entry.set_text(settings.get("PROTON", ""))
+            self.select_proton_path(settings.get("PROTON", ""))
             self.log_level.set_selected(int(settings.get("VICTORY_UM_LOG", "1")) if settings.get("VICTORY_UM_LOG", "1") in {"0", "1", "2"} else 1)
             self.telemetry_switch.set_active(settings.get("VICTORY_UM_SUBMIT_LOG", "0") == "1")
+
+    def refresh_proton_options(self, selected_path: str = "") -> None:
+        options = [_("Automatic (env.sh)")]
+        paths = [""]
+        for name, path in discover_proton_versions():
+            options.append(f"{name} — {path}")
+            paths.append(path)
+        if selected_path and selected_path not in paths:
+            options.append(_("Configured path (not detected)") + f" — {selected_path}")
+            paths.append(selected_path)
+        self.proton_options = paths
+        self.proton_dropdown.set_model(Gtk.StringList.new(options))
+        selected = paths.index(selected_path) if selected_path in paths else 0
+        self.proton_dropdown.set_selected(selected)
+
+    def select_proton_path(self, path: str) -> None:
+        self.refresh_proton_options(path)
 
     def refresh_project_label(self) -> None:
         self.project_label.set_text(str(self.project) if self.project.is_dir() else _("No project selected"))
@@ -318,16 +360,14 @@ class MainWindow(Adw.ApplicationWindow):
     def browse_game(self, *_):
         self.choose_folder(_("Choose game dump folder"), lambda path: self.game_entry.set_text(str(path)))
 
-    def browse_proton(self, *_):
-        self.choose_folder(_("Choose Proton folder"), lambda path: self.proton_entry.set_text(str(path)))
-
     def save_settings(self, *_):
         if not self.project.is_dir():
             self.settings_status.set_text(_("Choose a project folder first."))
             return
         values = {
             "GAME": self.game_entry.get_text(),
-            "PROTON": self.proton_entry.get_text(),
+            "PROTON": self.proton_options[self.proton_dropdown.get_selected()]
+                      if self.proton_dropdown.get_selected() < len(self.proton_options) else "",
             "VICTORY_UM_LOG": str(self.log_level.get_selected()),
             "VICTORY_UM_SUBMIT_LOG": "1" if self.telemetry_switch.get_active() else "0",
         }
