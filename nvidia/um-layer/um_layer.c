@@ -2612,7 +2612,7 @@ bind_whole(Device *d, VkBuffer buffer, uint64_t size, VkDeviceMemory memory, uin
       .signalSemaphoreCount = 1,
       .pSignalSemaphores = &d->bound,
    };
-   VkResult r = d->QueueBindSparse(d->bind_queue, 1, &info, VK_NULL_HANDLE);
+   VkResult r = submit_driver_sparse(d, d->bind_queue, 1, &info, VK_NULL_HANDLE);
    if (!r)
       d->bound_value = value;
    pthread_mutex_unlock(&d->bind_lock);
