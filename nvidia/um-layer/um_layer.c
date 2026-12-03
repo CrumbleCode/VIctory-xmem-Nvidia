@@ -315,6 +315,7 @@ typedef struct Device {
     * own binaries (VK_KHR_pipeline_binary) and made from them later. */
    bool pipebin;
    SubmitStats submit_stats; /* opt-in, per-device Group 1.1 telemetry */
+   int64_t submit_report_ns;
 
    /* The card's side, on a device that opens title memory. */
    VkQueue bind_queue;
@@ -2739,12 +2740,17 @@ count_wait(Device *d, uint64_t bound)
 static int
 submit_log_enabled(void)
 {
-   static int enabled = -1;
-   if (enabled < 0) {
+   static int enabled; /* 0: not initialized, 1: off, 2: on */
+   int state = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+   if (!state) {
       const char *e = getenv("VICTORY_UM_SUBMIT_LOG");
-      enabled = e && atoi(e) != 0;
+      const int chosen = e && atoi(e) != 0 ? 2 : 1;
+      int expected = 0;
+      __atomic_compare_exchange_n(&enabled, &expected, chosen, false,
+                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+      state = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
    }
-   return enabled;
+   return state == 2;
 }
 
 #define SUBMIT_ADD(d, field, value) \
@@ -2763,11 +2769,10 @@ submit_max(uint64_t *where, uint64_t value)
 static void
 submit_stats_report(Device *d, int64_t now)
 {
-   static int64_t next_report;
-   int64_t next = __atomic_load_n(&next_report, __ATOMIC_RELAXED);
+   int64_t next = __atomic_load_n(&d->submit_report_ns, __ATOMIC_RELAXED);
    if (now < next)
       return;
-   if (!__atomic_compare_exchange_n(&next_report, &next, now + 10000000000ll,
+   if (!__atomic_compare_exchange_n(&d->submit_report_ns, &next, now + 10000000000ll,
                                     false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
       return;
 #define LOAD(field) (unsigned long long)__atomic_load_n(&d->submit_stats.field, __ATOMIC_RELAXED)
