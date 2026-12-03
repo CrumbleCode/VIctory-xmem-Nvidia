@@ -131,3 +131,14 @@ Prefer periodic aggregate reporting over per-submit logging. Make logging config
   - `48a3a8a69cef1b2455cef3e047fb6fff40c06429` — forward declaration for sparse helper.
   - `d5410358deeae33bef270ea8ade92c8d02e11d1c` — README setting documentation.
 - No build or runtime test has yet been run. The next step is compile validation and the existing layer test, followed by a driver-620 run with telemetry off/on to quantify diagnostic overhead. Treat the current patch as implemented but not yet build-verified.
+
+
+### 2026-12-03 — GitHub Actions compile workflow added
+
+- User confirmed their local environment is PikaOS (Debian Sid) and is currently away from the machine; agreed to use GitHub Actions for interim compile validation.
+- Added `.github/workflows/nvidia-layer.yml` (commit `21174bd8949efdbd9b191c409aedd7dc8602f37e`).
+- Workflow runs on Ubuntu 24.04 for changes under `nvidia/um-layer/`, the NVIDIA README, or the workflow itself; it can also be started manually.
+- It fetches the exact Vulkan-Headers submodule from the vkd3d-proton revision pinned in `setup.sh`, generates the GLSL header, and compiles the layer shared library, vkprobe helper, and test_layer executable.
+- This is compile/link validation only. The runner does not have the NVIDIA GPU/620 driver needed to execute the layer test.
+- First workflow run has not yet been observed; the commit-scoped Actions lookup returned no runs at the time of this note. Do not mark Group 1.1 build-verified until a successful Actions run is confirmed.
+- Next: confirm the workflow is recognized and runs; fix any CI/build failures, then use the user's PikaOS + driver 620 environment for runtime validation when available.
