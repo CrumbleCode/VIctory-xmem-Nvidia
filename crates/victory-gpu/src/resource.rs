@@ -1770,12 +1770,59 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // What is kept for the render targets a world makes in its first
         // frame ([`targets_room_kept`]) counts as used.
         Some([budget, used, ..]) => {
-            used < budget / 100 * 92
-                && used.saturating_sub(crate::pool::texture_room()) + targets_room_kept()
-                    < budget / 100 * ROOM_PERCENT
+            let pool_room = crate::pool::texture_room();
+            let kept = targets_room_kept();
+            let under_most = used < budget / 100 * 92;
+            let under_line = used.saturating_sub(pool_room) + kept < budget / 100 * ROOM_PERCENT;
+            room_said(budget, used, filled, pool_room, kept, under_most, under_line);
+            under_most && under_line
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// What [`room`] weighed, said every 10 s (MB): which of its two lines
+/// holds the texture queue back, and how much of it is kept for render
+/// targets not made yet ([`targets_room_kept`]).
+#[cfg(windows)]
+fn room_said(
+    budget: u64,
+    used: u64,
+    filled: u64,
+    pool_room: u64,
+    kept: u64,
+    under_most: bool,
+    under_line: bool,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = SAID.load(Relaxed);
+    if now < last + 10_000 || SAID.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let targets = HOST_TEXTURES[1]
+        .load(Relaxed)
+        .saturating_sub(KINDS[1].load(Relaxed));
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        budget = mb(budget),
+        used = mb(used),
+        textures = mb(filled),
+        pool_room = mb(pool_room),
+        targets = mb(targets),
+        kept_for_targets = mb(kept),
+        line = mb(budget / 100 * ROOM_PERCENT),
+        most = mb(budget / 100 * 92),
+        under_most,
+        under_line,
+        "texture room: {}",
+        match (under_most, under_line) {
+            (true, true) => "room",
+            (false, _) => "none: the card's use is past 92 % of the budget",
+            (true, false) => "none: use less the pool's room plus what is kept for targets is past the line",
+        }
+    );
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
