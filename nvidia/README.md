@@ -402,12 +402,22 @@ few programs without that, the translator has switches that name programs
 | Switch | What it does to the programs it names |
 |---|---|
 | `VICTORY_RETRANSLATE=<programs>:<tag>` | A translation key of their own for each tag: change the tag with any switch below and only these programs are translated again (the rest come from the cache) |
+| `VICTORY_HALVES_SYNC=<programs>` | Where a console wave runs as two host waves that exchange through LDS: every meeting a group barrier with every memory fence, and one more barrier before the exchange's write |
+| `VICTORY_WAVE_FORM=<programs>:<form>` | A console wave64 compute program on 32-lane waves takes this form first if it translates there: `early-outs`, `skips`, `local`, `local-any`, `pair` |
+| `VICTORY_F16_ROUND=<programs>:zero`, `:nearest` or `:clamp` | 16-bit float results rounded toward zero or to nearest whatever the host's `f32tof16` does (driver 615 rounded toward zero, 620.73 to nearest: `wave64_tests`), or (`clamp`) the host's with a finite overflow kept at ±65504 instead of infinity |
+| `VICTORY_D16_TYPED=<programs>:float` | Their 16-bit channels of typed buffer views not moved as integers (raw bits through a view of unknown format, undefined for a float format) but as floats through the view's format (77 programs move them so) |
 | `VICTORY_LDS_WHOLE=face` or `=<hashes>` | The face network's programs (or those named) given 32 KiB less 512 bytes of shared memory instead of their header's size, the translator's own dwords after it: their accesses past the header's size stay in their own part (the mandy project PR #3262 gives them 32 KiB). A translation key of their own; no effect seen on 620.73's lips |
 
 `<programs>` is a comma list of the 16 hex digits run logs name shaders by,
 or `@<file>` with such hashes (a Windows path: `Z:\home\...`); several
 entries are separated by `;`. With every switch unset the translations are
 byte for byte what they were (checked over all 26,503 containers).
+
+Example: the face network rounded toward zero, nothing else touched:
+
+```sh
+VICTORY_RETRANSLATE='@Z:\home\me\face.txt:f16zero' VICTORY_F16_ROUND='@Z:\home\me\face.txt:zero' ./run.sh play
+```
 
 ## Testing the layer alone
 

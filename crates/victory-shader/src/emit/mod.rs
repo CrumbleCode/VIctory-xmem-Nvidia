@@ -557,6 +557,15 @@ pub(crate) fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // A form asked for by name (`VICTORY_WAVE_FORM`, [`switches`]), if it translates.
+    if native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && let Some(form) = switches::current("VICTORY_WAVE_FORM")
+        && let Some(shader) = forced_form(c, native, p, st, io, res, &form)
+    {
+        return Ok(shader);
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -753,6 +762,45 @@ pub(crate) fn emit(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+}
+
+/// The program in the form `form` names (`VICTORY_WAVE_FORM`), if it translates there with
+/// 32-lane waves.
+fn forced_form(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    form: &str,
+) -> Option<HostShader> {
+    let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
+    let other = |q: Option<ir::Program>| -> Option<Result<(HostShader, Option<u32>), ShaderError>> {
+        let q = q?;
+        let st = structure::structure(&q).ok()?;
+        let io = io::raise(&q, native).ok()?;
+        let res = resource::track(&q, &native.layout, native.stage, Some(&st)).ok()?;
+        Some(emit_program(c, native, &q, &st, &io, &res))
+    };
+    let r = match form {
+        "early-outs" => other(ir::without_early_outs(p))?,
+        "skips" => other(ir::without_skips(p, false))?,
+        "local" => lower::with_local_waves(|| emit_program(c, native, p, st, io, res)),
+        "local-any" => lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res)),
+        "pair" => lower::with_pair_meetings(|| widen(c, native, p, why)),
+        _ => return None,
+    };
+    if why {
+        match &r {
+            Ok((_, wave)) => eprintln!("WAVE64-FORM {form}: wave {wave:?}"),
+            Err(e) => eprintln!("WAVE64-FORM {form}: {e}"),
+        }
+    }
+    match r {
+        Ok((shader, wave)) if wave != Some(64) => Some(shader),
+        _ => None,
+    }
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane

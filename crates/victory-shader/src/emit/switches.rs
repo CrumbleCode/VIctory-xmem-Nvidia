@@ -13,6 +13,25 @@
 //! switch below, and only those programs are translated again (the rest come
 //! from the cache as before). Without it a switch takes effect only for
 //! programs not in the cache yet.
+//!
+//! - `VICTORY_HALVES_SYNC=<programs>`: where a console wave runs as two host
+//!   waves that exchange through LDS, every meeting is a group barrier with
+//!   all memory fences (not the LDS fence alone), and the exchange gets a
+//!   further barrier before its write.
+//! - `VICTORY_WAVE_FORM=<programs>:<form>`: a console wave64 compute program
+//!   on 32-lane hosts takes this form first, if it translates in it:
+//!   `early-outs` (without its early-outs), `skips` (without skips), `local`
+//!   (each host wave on its own), `local-any` (the same, every mask per host
+//!   wave), `pair` (wave-wide branches, pair barriers).
+//! - `VICTORY_F16_ROUND=<programs>:<mode>`: 16-bit float results not as the
+//!   host's `f32tof16` rounds them (toward zero on NVIDIA's driver 615, to
+//!   nearest on 620.73) but `zero` (toward zero), `nearest` (to nearest, ties
+//!   to even, as the console) or `clamp` (the host's, with an overflow of a
+//!   finite value kept at the largest half instead of infinity).
+//! - `VICTORY_D16_TYPED=<programs>:float`: their 16-bit channels of typed
+//!   buffer views are not moved as integers (raw bits through a view of
+//!   `Unknown` format, which is undefined for a view of a float format and
+//!   driver dependent) but as floats through the view's format.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
