@@ -1754,9 +1754,10 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// Whether more host copies of textures the title fills may be made for shaders
 /// that pick textures by index (`draw.rs` `heap_textures`): always up to
 /// [`texture_floor_bytes`] bytes of them, beyond that while the card's memory
-/// in use by this process is under nine tenths of the budget the system gives
-/// it ([`ROOM_PERCENT`] says another share). Past the budget the system moves
-/// the card's memory into the PC's, which ended runs 20 and 24.
+/// in use by this process is under [`room_cap_percent`] of the budget the
+/// system gives it, and under [`room_percent`] with the free space of texture
+/// blocks taken off. Past the budget the system moves the card's memory into
+/// the PC's, which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1772,8 +1773,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         Some([budget, used, ..]) => {
             let pool_room = crate::pool::texture_room();
             let kept = targets_room_kept();
-            let under_most = used < budget / 100 * 92;
-            let under_line = used.saturating_sub(pool_room) + kept < budget / 100 * ROOM_PERCENT;
+            let under_most = used < budget / 100 * room_cap_percent();
+            let under_line = used.saturating_sub(pool_room) + kept < budget / 100 * room_percent();
             room_said(budget, used, filled, pool_room, kept, under_most, under_line);
             under_most && under_line
         }
@@ -1812,7 +1813,7 @@ fn room_said(
         pool_room = mb(pool_room),
         targets = mb(targets),
         kept_for_targets = mb(kept),
-        line = mb(budget / 100 * ROOM_PERCENT),
+        line = mb(budget / 100 * room_percent()),
         most = mb(budget / 100 * 92),
         under_most,
         under_line,
@@ -1898,6 +1899,34 @@ pub(crate) fn room_lately() -> bool {
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
 const ROOM_PERCENT: u64 = 86;
+
+/// The card's memory in use, less the free space of texture blocks, under
+/// which [`room`] lets new textures be made: `VICTORY_TEXTURE_ROOM_PERCENT`
+/// (50 to 97), else [`ROOM_PERCENT`].
+#[cfg(windows)]
+pub(crate) fn room_percent() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_PERCENT", ROOM_PERCENT))
+}
+
+/// The card's memory in use, all of it, under which [`room`] lets new
+/// textures be made: `VICTORY_TEXTURE_ROOM_CAP_PERCENT` (50 to 97), else 92.
+/// Past the budget the kernel does not refuse memory: it moves what does not
+/// fit to the PC's memory, which the card then reads over the bus. Raised,
+/// fewer textures wait; too high, frames stall at random.
+#[cfg(windows)]
+pub(crate) fn room_cap_percent() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| percent_from("VICTORY_TEXTURE_ROOM_CAP_PERCENT", 92))
+}
+
+#[cfg(windows)]
+fn percent_from(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(default, |percent| percent.clamp(50, 97))
+}
 
 /// For the card accounting line ([`card_accounting`]): the title texture
 /// made for a view of memory at `address` with the resource description
