@@ -1844,33 +1844,91 @@ fn room_said(
 /// loads and gets it back as the targets are made.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    let most = 3221225472;
+    use std::sync::atomic::Ordering::Relaxed;
+    let most: u64 = 3221225472;
     let settle = 20000;
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
         .saturating_sub(KINDS[1].load(Relaxed));
-    // Once render targets have settled (no >= 64 MiB growth for `settle` ms),
-    // return the unused reserve back to the texture budget (Vertex / HotScarlett).
-    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    const STEP: u64 = 64 << 20;
-    let now = crate::host::now_ms();
-    let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
-    let (last, since) = if targets >= last.saturating_add(STEP) {
-        (targets, now)
-    } else if targets.saturating_add(STEP) <= last {
-        (targets, since)
-    } else {
-        (last, since)
-    };
-    GREW[0].store(last, Relaxed);
-    GREW[1].store(since, Relaxed);
-    if settle > 0 && targets >= most / 2 && now.saturating_sub(since) >= settle {
-        0
-    } else {
-        most.saturating_sub(targets)
+    static STATE: std::sync::Mutex<TargetsRoom> = std::sync::Mutex::new(TargetsRoom {
+        mark: 0,
+        since: 0,
+        let_go: false,
+        let_go_at: 0,
+    });
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let was = *state;
+    *state = targets_room_step(was, targets, crate::host::now_ms(), targets_settled_floor(), settle);
+    if state.let_go && !was.let_go {
+        tracing::info!(targets_mb = targets >> 20, "room kept for render targets let go: they stopped growing");
+    } else if was.let_go && !state.let_go {
+        tracing::info!(
+            then_mb = was.let_go_at >> 20,
+            now_mb = targets >> 20,
+            "targets grew after the room kept for them was let go: it is kept again ({} MB)",
+            most.saturating_sub(targets) >> 20
+        );
     }
+    if state.let_go { 0 } else { most.saturating_sub(targets) }
+}
+
+/// What [`targets_room_kept`] keeps between askings: the most the render
+/// targets held since they last grew by a step (or since the room was let
+/// go, whichever is more), when that was, whether the room is let go and
+/// what they held then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TargetsRoom {
+    mark: u64,
+    since: u64,
+    let_go: bool,
+    let_go_at: u64,
+}
+
+/// One asking of [`targets_room_kept`]: `targets` bytes at `now` ms. The
+/// room is let go once they hold `floor` or more and have not grown by
+/// 64 MiB over the mark for `settle` ms; it is kept again when they grow by
+/// that much over the mark. They shrink and grow back by tens of MB as the
+/// view changes: measured from a dip, or from a mark set before smaller
+/// growth, that read as growth and the room was let go and kept again in
+/// turn every 20 s. So a shrink never lowers the mark, and letting go sets
+/// it to what they hold then if that is more.
+fn targets_room_step(s: TargetsRoom, targets: u64, now: u64, floor: u64, settle: u64) -> TargetsRoom {
+    const STEP: u64 = 64 << 20;
+    let mut s = s;
+    if targets >= s.mark.saturating_add(STEP) {
+        s.mark = targets;
+        s.since = now;
+    }
+    let let_go = settle > 0 && targets >= floor && now.saturating_sub(s.since) >= settle;
+    if let_go && !s.let_go {
+        s.mark = s.mark.max(targets);
+        s.let_go_at = targets;
+    }
+    s.let_go = let_go;
+    s
+}
+
+/// The render targets' bytes from which, once they stopped growing, the
+/// room kept for them goes back to textures ([`targets_room_kept`]):
+/// `VICTORY_TARGETS_SETTLED_MB` (0 to 3072), else 1,024 MB. Before the
+/// world they hold ~650 MB; in the world 1.4-1.5 GB in the open-world save
+/// at 1706x960 on an RTX 4070, 2.0-2.4 GB in other runs. The floor was half
+/// the 3,072 MB kept (1,536 MB), which those 1.5 GB never reached: 1.57 GB
+/// stayed kept the whole run and closed the texture room at 85 % of the
+/// budget (Darner fcca3f0 lets their park's room go the same way once what
+/// it waits for has come).
+#[cfg(windows)]
+fn targets_settled_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TARGETS_SETTLED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb <= 3072)
+            .unwrap_or(1024);
+        mb << 20
+    })
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -3928,6 +3986,59 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+
+    /// The room kept for render targets is let go once they settle above
+    /// the floor, and kept again only for 64 MiB of growth over the most
+    /// they held, not for a dip and its way back.
+    #[test]
+    fn the_targets_room_goes_once_they_settle_and_comes_back_for_real_growth() {
+        let mb = |n: u64| n << 20;
+        let mut s = TargetsRoom {
+            mark: 0,
+            since: 0,
+            let_go: false,
+            let_go_at: 0,
+        };
+        let at = |s: &mut TargetsRoom, t: u64, now: u64| {
+            *s = targets_room_step(*s, mb(t), now, mb(1024), 20_000);
+            s.let_go
+        };
+        assert!(!at(&mut s, 400, 0), "before the world");
+        assert!(!at(&mut s, 1477, 1_000));
+        assert!(!at(&mut s, 1524, 15_000), "small growth: not yet settled");
+        assert!(at(&mut s, 1524, 21_000), "settled 20 s");
+        assert!(at(&mut s, 1460, 22_000), "a dip");
+        assert!(at(&mut s, 1541, 23_000), "back over the dip, not 64 MiB over the mark");
+        assert!(at(&mut s, 1587, 24_000), "63 MiB over the mark");
+        assert!(!at(&mut s, 1590, 25_000), "64 MiB over the mark: kept again");
+        assert!(at(&mut s, 1590, 45_000), "settled again");
+        // Creeping by 10 MB a time to 63 MiB over the level it was let go
+        // at stays let go; 64 MiB brings it back.
+        let mut c = TargetsRoom { mark: 0, since: 0, let_go: false, let_go_at: 0 };
+        assert!(!at(&mut c, 1500, 0));
+        assert!(at(&mut c, 1500, 20_000));
+        for (i, t) in (1510..=1560).step_by(10).enumerate() {
+            assert!(at(&mut c, t, 21_000 + i as u64 * 1_000), "{t}");
+        }
+        assert!(at(&mut c, 1563, 30_000), "63 MiB over");
+        assert!(!at(&mut c, 1564, 31_000), "64 MiB over");
+        // The prison's cut to play: +125 at once brings it back; let go
+        // again 20 s later, the level then (1,794) is the new mark.
+        let mut p = TargetsRoom { mark: 0, since: 0, let_go: false, let_go_at: 0 };
+        assert!(!at(&mut p, 1655, 0));
+        assert!(at(&mut p, 1655, 20_000));
+        assert!(!at(&mut p, 1780, 21_000), "+125");
+        assert!(!at(&mut p, 1794, 30_000));
+        assert!(at(&mut p, 1794, 41_000));
+        assert_eq!((p.mark, p.let_go_at), (mb(1794), mb(1794)));
+        assert!(at(&mut p, 1844, 42_000), "+50 over the new mark");
+        // Under the floor the room stays kept, and with no settling at all.
+        let mut low = TargetsRoom { mark: 0, since: 0, let_go: false, let_go_at: 0 };
+        assert!(!at(&mut low, 900, 0));
+        assert!(!at(&mut low, 900, 100_000));
+        let off = targets_room_step(low, mb(2000), 200_000, mb(1024), 0);
+        assert!(!off.let_go);
+    }
     use super::*;
     use crate::object::slot;
 
