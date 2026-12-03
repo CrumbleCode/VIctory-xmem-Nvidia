@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include <vulkan/vulkan.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
