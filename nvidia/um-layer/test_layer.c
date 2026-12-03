@@ -94,6 +94,7 @@ static VkQueue queue;
 static VkCommandPool pool;
 static VkBuffer readback;
 static volatile uint32_t *readback_cpu;
+static bool use_legacy_submit;
 
 static void
 gpu(void (*record)(VkCommandBuffer, void *), void *arg)
@@ -109,9 +110,14 @@ gpu(void (*record)(VkCommandBuffer, void *), void *arg)
    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 0, 0, 1, &mb};
    vkCmdPipelineBarrier2(cb, &dep);
    vkEndCommandBuffer(cb);
-   VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, 0, cb};
-   VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, 0, 0, 0, 0, 1, &cbi};
-   vkQueueSubmit2(queue, 1, &si, VK_NULL_HANDLE);
+   if (use_legacy_submit) {
+      VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, 1, &cb, 0, 0};
+      vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+   } else {
+      VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, 0, cb};
+      VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, 0, 0, 0, 0, 1, &cbi};
+      vkQueueSubmit2(queue, 1, &si, VK_NULL_HANDLE);
+   }
    vkQueueWaitIdle(queue);
    vkFreeCommandBuffers(card, pool, 1, &cb);
 }
@@ -271,8 +277,13 @@ main(void)
    VkBufferDeviceAddressInfo bda = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, 0, mirror};
    CHECK("device address", vkGetBufferDeviceAddress(card, &bda) != 0);
 
-   CHECK("card reads what was shown before the window", read_mirror(mirror, 16 << 20) == 0x11111111);
-   CHECK("and the same pages at their second place", read_mirror(mirror, 32 << 20) == 0x11111111);
+   /* Exercise the legacy submit wrapper once as well as the submit2 path
+    * used by the remaining readbacks. */
+   use_legacy_submit = true;
+   CHECK("legacy vkQueueSubmit reads shown memory", read_mirror(mirror, 16 << 20) == 0x11111111);
+   use_legacy_submit = false;
+   CHECK("vkQueueSubmit2 reads the same pages at their second place",
+         read_mirror(mirror, 32 << 20) == 0x11111111);
    ram_window[(1 << 20) / 4] = 0x33333333;
    CHECK("card reads the processor's later write", read_mirror(mirror, 16 << 20) == 0x33333333);
    struct fill f = {mirror, (16 << 20) + 8, 0x44444444};
