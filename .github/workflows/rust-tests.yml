@@ -39,4 +39,4 @@ jobs:
           cache-on-failure: true
 
       - name: Run victory-hle tests
-        run: cargo test --locked -p victory-hle -- --test-threads=1
+        run: cargo test --locked -p victory-hle
