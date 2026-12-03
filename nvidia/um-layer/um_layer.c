@@ -254,6 +254,13 @@ typedef struct Window {
    uint64_t start, size;
 } Window;
 
+typedef struct SubmitStats {
+   uint64_t app_legacy, app_submit2, batches_legacy, batches_submit2;
+   uint64_t cmd_legacy, cmd_submit2, wait_legacy, wait_submit2, signal_legacy, signal_submit2;
+   uint64_t driver_legacy, driver_submit2, driver_sparse, sparse_ranges;
+   uint64_t wrapper_ns, wrapper_max_ns, driver_ns, driver_max_ns;
+} SubmitStats;
+
 typedef struct Device {
    VkDevice device;
    Instance *instance;
@@ -307,6 +314,7 @@ typedef struct Device {
    /* VICTORY_UM_PIPEBIN=<dir>: slow compute pipelines kept as the driver's
     * own binaries (VK_KHR_pipeline_binary) and made from them later. */
    bool pipebin;
+   SubmitStats submit_stats; /* opt-in, per-device Group 1.1 telemetry */
 
    /* The card's side, on a device that opens title memory. */
    VkQueue bind_queue;
@@ -1217,7 +1225,7 @@ send_binds_after(Device *d, const Window *windows, uint32_t window_count, Binds 
          .signalSemaphoreCount = 1,
          .pSignalSemaphores = &d->bound,
       };
-      VkResult r = d->QueueBindSparse(d->bind_queue, 1, &info, VK_NULL_HANDLE);
+      VkResult r = submit_driver_sparse(d, d->bind_queue, 1, &info, VK_NULL_HANDLE);
       if (!r)
          d->bound_value = value;
       pthread_mutex_unlock(&d->bind_lock);
@@ -1470,7 +1478,7 @@ send_unbinds(Device *d, Binds *b, uint64_t value, const uint64_t *waits, const V
       .signalSemaphoreCount = 1,
       .pSignalSemaphores = &d->unbound,
    };
-   VkResult r = d->QueueBindSparse(d->unbind_queue, 1, &info, VK_NULL_HANDLE);
+   VkResult r = submit_driver_sparse(d, d->unbind_queue, 1, &info, VK_NULL_HANDLE);
    if (r)
       say(0, "released pages not taken off the card (%d)", r);
    um.counts[C_EARLY_RANGES] += n;
@@ -2725,12 +2733,142 @@ count_wait(Device *d, uint64_t bound)
    }
 }
 
+/* ------------------------------------------------------------------------ */
+/* Opt-in queue-submit telemetry (VICTORY_UM_SUBMIT_LOG=1).                 */
+
+static int
+submit_log_enabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *e = getenv("VICTORY_UM_SUBMIT_LOG");
+      enabled = e && atoi(e) != 0;
+   }
+   return enabled;
+}
+
+#define SUBMIT_ADD(d, field, value) \
+   __atomic_fetch_add(&(d)->submit_stats.field, (uint64_t)(value), __ATOMIC_RELAXED)
+
+static void
+submit_max(uint64_t *where, uint64_t value)
+{
+   uint64_t old = __atomic_load_n(where, __ATOMIC_RELAXED);
+   while (old < value &&
+          !__atomic_compare_exchange_n(where, &old, value, true,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      ;
+}
+
+static void
+submit_stats_report(Device *d, int64_t now)
+{
+   static int64_t next_report;
+   int64_t next = __atomic_load_n(&next_report, __ATOMIC_RELAXED);
+   if (now < next)
+      return;
+   if (!__atomic_compare_exchange_n(&next_report, &next, now + 10000000000ll,
+                                    false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return;
+#define LOAD(field) (unsigned long long)__atomic_load_n(&d->submit_stats.field, __ATOMIC_RELAXED)
+   fprintf(stderr,
+           "um-layer: submit totals (cumulative, device %p): app legacy=%llu submit2=%llu; "
+           "batches=%llu/%llu cmd=%llu/%llu waits=%llu/%llu signals=%llu/%llu; "
+           "driver legacy=%llu submit2=%llu sparse=%llu ranges=%llu; "
+           "wrapper %.3f ms total (max %.3f), driver %.3f ms total (max %.3f)\n",
+           (void *)d->device, LOAD(app_legacy), LOAD(app_submit2),
+           LOAD(batches_legacy), LOAD(batches_submit2), LOAD(cmd_legacy), LOAD(cmd_submit2),
+           LOAD(wait_legacy), LOAD(wait_submit2), LOAD(signal_legacy), LOAD(signal_submit2),
+           LOAD(driver_legacy), LOAD(driver_submit2), LOAD(driver_sparse), LOAD(sparse_ranges),
+           LOAD(wrapper_ns) / 1e6, LOAD(wrapper_max_ns) / 1e6,
+           LOAD(driver_ns) / 1e6, LOAD(driver_max_ns) / 1e6);
+#undef LOAD
+}
+
+static VkResult
+submit_driver_legacy(Device *d, VkQueue queue, uint32_t count,
+                     const VkSubmitInfo *submits, VkFence fence, bool enabled)
+{
+   if (!enabled)
+      return d->QueueSubmit(queue, count, submits, fence);
+   const int64_t start = now_ns();
+   VkResult r = d->QueueSubmit(queue, count, submits, fence);
+   const uint64_t ns = (uint64_t)(now_ns() - start);
+   SUBMIT_ADD(d, driver_legacy, 1);
+   SUBMIT_ADD(d, driver_ns, ns);
+   submit_max(&d->submit_stats.driver_max_ns, ns);
+   return r;
+}
+
+static VkResult
+submit_driver_2(Device *d, VkQueue queue, uint32_t count,
+                const VkSubmitInfo2 *submits, VkFence fence, bool enabled)
+{
+   if (!enabled)
+      return d->QueueSubmit2(queue, count, submits, fence);
+   const int64_t start = now_ns();
+   VkResult r = d->QueueSubmit2(queue, count, submits, fence);
+   const uint64_t ns = (uint64_t)(now_ns() - start);
+   SUBMIT_ADD(d, driver_submit2, 1);
+   SUBMIT_ADD(d, driver_ns, ns);
+   submit_max(&d->submit_stats.driver_max_ns, ns);
+   return r;
+}
+
+static VkResult
+submit_driver_sparse(Device *d, VkQueue queue, uint32_t count,
+                     const VkBindSparseInfo *infos, VkFence fence)
+{
+   if (!submit_log_enabled())
+      return d->QueueBindSparse(queue, count, infos, fence);
+   uint64_t ranges = 0;
+   for (uint32_t i = 0; i < count; i++)
+      ranges += infos[i].bufferBindCount + infos[i].imageOpaqueBindCount + infos[i].imageBindCount;
+   const int64_t start = now_ns();
+   VkResult r = d->QueueBindSparse(queue, count, infos, fence);
+   const uint64_t ns = (uint64_t)(now_ns() - start);
+   SUBMIT_ADD(d, driver_sparse, 1);
+   SUBMIT_ADD(d, sparse_ranges, ranges);
+   SUBMIT_ADD(d, driver_ns, ns);
+   submit_max(&d->submit_stats.driver_max_ns, ns);
+   return r;
+}
+
+static void
+submit_stats_finish(Device *d, bool enabled, int64_t start)
+{
+   if (!enabled)
+      return;
+   const uint64_t ns = (uint64_t)(now_ns() - start);
+   SUBMIT_ADD(d, wrapper_ns, ns);
+   submit_max(&d->submit_stats.wrapper_max_ns, ns);
+   submit_stats_report(d, now_ns());
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_QueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence)
 {
+   const bool enabled = submit_log_enabled();
+   const int64_t started = enabled ? now_ns() : 0;
    Device *d = device_of(queue);
-   if (!d->bind_queue)
-      return d->QueueSubmit2(queue, count, submits, fence);
+   if (enabled) {
+      uint64_t cmds = 0, waits = 0, signals = 0;
+      for (uint32_t i = 0; i < count; i++) {
+         cmds += submits[i].commandBufferInfoCount;
+         waits += submits[i].waitSemaphoreInfoCount;
+         signals += submits[i].signalSemaphoreInfoCount;
+      }
+      SUBMIT_ADD(d, app_submit2, 1);
+      SUBMIT_ADD(d, batches_submit2, count);
+      SUBMIT_ADD(d, cmd_submit2, cmds);
+      SUBMIT_ADD(d, wait_submit2, waits);
+      SUBMIT_ADD(d, signal_submit2, signals);
+   }
+   if (!d->bind_queue) {
+      VkResult r = submit_driver_2(d, queue, count, submits, fence, enabled);
+      submit_stats_finish(d, enabled, started);
+      return r;
+   }
    pthread_mutex_lock(&um.lock);
    flush(d);
    Queue *q = queue_of(d, queue);
@@ -2738,8 +2876,11 @@ layer_QueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, 
    const uint64_t done = q ? ++q->value : 0;
    count_wait(d, bound);
    pthread_mutex_unlock(&um.lock);
-   if (!q)
-      return d->QueueSubmit2(queue, count, submits, fence);
+   if (!q) {
+      VkResult r = submit_driver_2(d, queue, count, submits, fence, enabled);
+      submit_stats_finish(d, enabled, started);
+      return r;
+   }
 
    VkSubmitInfo2 *copy = calloc(count ? count : 1, sizeof(*copy));
    memcpy(copy, submits, count * sizeof(*copy));
@@ -2772,19 +2913,38 @@ layer_QueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, 
    };
    last->pSignalSemaphoreInfos = signals;
    last->signalSemaphoreInfoCount++;
-   VkResult r = d->QueueSubmit2(queue, n, copy, fence);
+   VkResult r = submit_driver_2(d, queue, n, copy, fence, enabled);
    free(waits);
    free(signals);
    free(copy);
+   submit_stats_finish(d, enabled, started);
    return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence)
 {
+   const bool enabled = submit_log_enabled();
+   const int64_t started = enabled ? now_ns() : 0;
    Device *d = device_of(queue);
-   if (!d->bind_queue)
-      return d->QueueSubmit(queue, count, submits, fence);
+   if (enabled) {
+      uint64_t cmds = 0, waits = 0, signals = 0;
+      for (uint32_t i = 0; i < count; i++) {
+         cmds += submits[i].commandBufferCount;
+         waits += submits[i].waitSemaphoreCount;
+         signals += submits[i].signalSemaphoreCount;
+      }
+      SUBMIT_ADD(d, app_legacy, 1);
+      SUBMIT_ADD(d, batches_legacy, count);
+      SUBMIT_ADD(d, cmd_legacy, cmds);
+      SUBMIT_ADD(d, wait_legacy, waits);
+      SUBMIT_ADD(d, signal_legacy, signals);
+   }
+   if (!d->bind_queue) {
+      VkResult r = submit_driver_legacy(d, queue, count, submits, fence, enabled);
+      submit_stats_finish(d, enabled, started);
+      return r;
+   }
    pthread_mutex_lock(&um.lock);
    flush(d);
    Queue *q = queue_of(d, queue);
@@ -2792,8 +2952,11 @@ layer_QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, Vk
    const uint64_t done = q ? ++q->value : 0;
    count_wait(d, bound);
    pthread_mutex_unlock(&um.lock);
-   if (!q)
-      return d->QueueSubmit(queue, count, submits, fence);
+   if (!q) {
+      VkResult r = submit_driver_legacy(d, queue, count, submits, fence, enabled);
+      submit_stats_finish(d, enabled, started);
+      return r;
+   }
    /* One submission of its own before and after, around the caller's. */
    VkResult r;
    if (bound) {
@@ -2810,11 +2973,15 @@ layer_QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, Vk
          .pWaitSemaphores = &d->bound,
          .pWaitDstStageMask = &stage,
       };
-      if ((r = d->QueueSubmit(queue, 1, &wait, VK_NULL_HANDLE)))
+      if ((r = submit_driver_legacy(d, queue, 1, &wait, VK_NULL_HANDLE, enabled))) {
+         submit_stats_finish(d, enabled, started);
          return r;
+      }
    }
-   if ((r = d->QueueSubmit(queue, count, submits, VK_NULL_HANDLE)))
+   if ((r = submit_driver_legacy(d, queue, count, submits, VK_NULL_HANDLE, enabled))) {
+      submit_stats_finish(d, enabled, started);
       return r;
+   }
    VkTimelineSemaphoreSubmitInfo timeline = {
       .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
       .signalSemaphoreValueCount = 1,
@@ -2826,7 +2993,9 @@ layer_QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, Vk
       .signalSemaphoreCount = 1,
       .pSignalSemaphores = &q->done,
    };
-   return d->QueueSubmit(queue, 1, &signal, fence);
+   r = submit_driver_legacy(d, queue, 1, &signal, fence, enabled);
+   submit_stats_finish(d, enabled, started);
+   return r;
 }
 
 /* ------------------------------------------------------------------------ */
