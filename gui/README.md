@@ -8,7 +8,7 @@ or reimplement `run.sh`, `setup.sh`, or `build.sh`.
 - Start the game (`./run.sh play`), run a verbose debug play (`VICTORY_UM_LOG=2`), prepare shaders, warm pipelines, and run
   the full system doctor.
 - Run project setup/repair and build the diagnostics profile.
-- Select the project folder, game dump folder, and optional Proton folder.
+- Select the project folder and game dump folder. The Proton dropdown scans the same standard install locations as `env.sh` when the UI starts; choose a detected version or leave `Automatic (env.sh)` selected. The selection is saved as `PROTON=` in `run.conf`.
 - Edit the supported settings in the project's `run.conf`:
   `GAME`, `PROTON`, `VICTORY_UM_LOG`, and `VICTORY_UM_SUBMIT_LOG`.
 - Stream task output into the GUI and cancel a running task.
