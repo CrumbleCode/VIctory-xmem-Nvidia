@@ -34,7 +34,7 @@ These figures are contextual measurements, not guaranteed current results. Prese
 
 ## Group 1.1 — current plan
 
-**Status: not yet instrumented or measured.**
+**Status: instrumentation implemented; build/runtime validation and measurements pending.**
 
 First inspect the actual NVIDIA Vulkan layer implementation and identify how it wraps device/queue function pointers. Then design a low-impact, instrumentation-only change to measure:
 
@@ -63,7 +63,7 @@ Prefer periodic aggregate reporting over per-submit logging. Make logging config
 2. Trace how the layer forwards calls to the next layer/driver and identify any submissions generated internally by the layer.
 3. Check existing logging, environment-variable conventions, synchronization primitives, and teardown/reporting paths.
 4. Propose the smallest instrumentation design before editing code.
-5. After user approval for code changes, implement the counters/timing, build the layer, run the existing layer test, and benchmark the same reproducible route/settings.
+5. Build the instrumented layer, run the existing layer test, and benchmark the same reproducible route/settings.
 6. Compare baseline and instrumented runs to quantify instrumentation overhead before trusting the measurements.
 
 ## Decision log
@@ -114,3 +114,20 @@ Prefer periodic aggregate reporting over per-submit logging. Make logging config
 - Suggested implementation structure: tiny helper(s) for atomic metric updates and timed downstream dispatch; preserve the existing wrapper control flow and VkResult return paths. Do not add a global mutex. Avoid dynamic allocation and log I/O in the hot path. The opt-in report can exchange/reset interval atomics on a coarse cadence (e.g. 10 s) and print from a safe reporting point; ensure only one reporter wins via an atomic timestamp/flag. If reporting from submit thread, include the report overhead in the opt-in caveat.
 - Be careful about concurrency and object lifetime: metrics should be owned by Device and only accessed while the device is live; do not introduce new queue/device waits. A per-device atomic interval is preferable to the existing global UM lock.
 - No source code was modified in this audit. No build or runtime test has been performed. Next action after approval: implement the instrumentation-only patch, inspect the diff, build/test on the user's driver-620 setup, then compare opt-in-off baseline against opt-in-on diagnostics.
+
+
+### 2026-12-03 — Group 1.1 opt-in instrumentation implemented
+
+- User explicitly approved implementation of the measurement-only Group 1.1 patch.
+- Added opt-in `VICTORY_UM_SUBMIT_LOG=1` to `nvidia/um-layer/um_layer.c`; it is cached once and defaults off. With it off, submit wrappers do not read timestamps, walk submit payloads, update metrics, or emit telemetry.
+- Added per-device atomic telemetry, separate from `um.counts[]` and `um.lock`. The counters cover application legacy/submit2 calls, batches, command buffers, wait/signal semaphores, actual downstream legacy/submit2 calls, internal sparse-bind calls and bind entries, plus cumulative wrapper/downstream CPU time and maxima.
+- Instrumented all submit forwarding paths: no-bind-queue direct forwarding, queue lookup fallback, submit2 forwarding, and each actual legacy downstream call (including layer-generated wait-only and signal-only submissions). Application payload counts are collected before the layer modifies/copies submit structures.
+- Instrumented the layer's three internal `QueueBindSparse` call sites separately from queue submits. Sparse bind-entry totals are the sum of buffer, image-opaque, and image bind counts in each `VkBindSparseInfo`.
+- Reports cumulative per-device totals approximately every 10 seconds when enabled. The report is intentionally not frame-aligned; opt-in instrumentation adds timestamp, atomic-counter, payload-walk, and occasional stderr-report overhead. No queue synchronization, semaphore, submit ordering, or memory-management behavior was intentionally changed.
+- Documented the setting in `nvidia/README.md`.
+- Commits:
+  - `344e140f0a49cfcbe0d74eb608137a022666198a` — initial telemetry implementation.
+  - `185056455311fc8d3590ca8f39ff9a30bbbe0d50` — atomic initialization and per-device report scheduling.
+  - `48a3a8a69cef1b2455cef3e047fb6fff40c06429` — forward declaration for sparse helper.
+  - `d5410358deeae33bef270ea8ade92c8d02e11d1c` — README setting documentation.
+- No build or runtime test has yet been run. The next step is compile validation and the existing layer test, followed by a driver-620 run with telemetry off/on to quantify diagnostic overhead. Treat the current patch as implemented but not yet build-verified.
