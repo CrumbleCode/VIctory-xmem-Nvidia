@@ -389,6 +389,25 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_UM_PIPEDUMP=<dir>` | The layer writes each pipeline request (its parts hashed) and each device to `<dir>`, to compare two runs |
 | `VICTORY_UM_PIPECHECK=1`, `2`, `3` | The layer makes a compute pipeline that took over a second again: from its cache's data (`1`); from the data an earlier run kept in the dump folder, kept with the cache (`2`) or alone (`3`) |
 
+## Trying another translation of a few programs
+
+Every change to the translator's sources translates every program again: a
+translation on disk is taken only if it was made by the same sources
+(`VICTORY_SHADER_SOURCE_HASH`, `crates/victory-shader/build.rs`), so the next
+start repairs ~25,700 translations (~20 minutes) and the next warm makes all
+~94,000 pipelines again (68 minutes on an RTX 4070). To try something on a
+few programs without that, the translator has switches that name programs
+(`crates/victory-shader/src/emit/switches.rs`), all off unless set:
+
+| Switch | What it does to the programs it names |
+|---|---|
+| `VICTORY_RETRANSLATE=<programs>:<tag>` | A translation key of their own for each tag: change the tag with any switch below and only these programs are translated again (the rest come from the cache) |
+
+`<programs>` is a comma list of the 16 hex digits run logs name shaders by,
+or `@<file>` with such hashes (a Windows path: `Z:\home\...`); several
+entries are separated by `;`. With every switch unset the translations are
+byte for byte what they were (checked over all 26,503 containers).
+
 ## Testing the layer alone
 
 ```sh

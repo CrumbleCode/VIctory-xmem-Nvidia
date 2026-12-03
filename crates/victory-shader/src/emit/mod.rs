@@ -107,6 +107,7 @@ mod sampler;
 mod shader;
 pub mod shadow_mask;
 pub mod sick;
+pub mod switches;
 #[cfg(all(test, windows))]
 mod size_tests;
 mod threading;
@@ -478,6 +479,10 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
 }
 
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    switches::with_program(container, || translate_named(container))
+}
+
+fn translate_named(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
