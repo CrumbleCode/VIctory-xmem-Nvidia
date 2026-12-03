@@ -157,3 +157,16 @@ Prefer periodic aggregate reporting over per-submit logging. Make logging config
 - CI validation: GitHub Actions run 47136091962 successfully built the `.deb`, inspected it, installed it on Ubuntu 24.04, and kept the GTK app open in an Xvfb/D-Bus smoke test for the expected timeout. The final package includes the one-click verbose debug-play action. Artifact `victory-xmem-gui-deb` (artifact ID 15740131776) was uploaded. This verifies package creation and basic GUI startup on Ubuntu 24.04, not the game scripts or PikaOS runtime.
 - Package CI is green on commit `58373b342536d9f56247b75b59ab0b90b205127c`; the later handoff-only update does not alter application/package files.
 - Draft PR #5 is open: https://github.com/lukibubi123-create/xmem-Nvidia/pull/5. Next: test launch, language selection, config preservation, script execution and cancellation on PikaOS. The CI package build does not verify game/runtime behavior.
+
+
+### 2026-12-03 — upstream input tapes merged; disabled fast path
+
+- User merged upstream PR #8, merge commit `8ea0691e76f0f0948abf4b9325ad6c79f5b66927`, bringing in both the latest `VICTORY_NO_NEUTRAL` fixes and the opt-in input recording/replay implementation.
+- Verified `run.conf` still contains `VICTORY_NO_NEUTRAL=0`; it does not set `VICTORY_INPUT_RECORD` or `VICTORY_INPUT_REPLAY`. Upstream `tape::open()` therefore resolves to `Mode::Off` by default. If both input variables are set, replay takes precedence because `open()` checks it first.
+- Local, narrowly scoped optimization committed as `d2ed5b0e58d9dc2656b7a163adf99b941d9b23c5` (`Avoid input tape mutex when recording is disabled`):
+  - Added an `AtomicBool` fast-path flag in `crates/victory-hle/src/modules/gameinput.rs`.
+  - The first tape access still takes `MODE`'s mutex and resolves the environment once. If the result is `Mode::Off`, it publishes the flag with Release ordering.
+  - Subsequent `pass()`, `mouse_moved()`, and `mouse_due()` calls return their ordinary off values after an Acquire load, without taking `MODE`'s mutex.
+  - Record/replay modes retain the existing mutex and file I/O behavior. No input format, replay timing, or input values were intentionally changed.
+- Validation status: reviewed the exact GitHub diff and verified the committed file. The merge's successful NVIDIA Vulkan-layer workflow does **not** build the Rust input code. No Rust workflow was triggered for the local commit (no run or status check returned). Do not claim Rust compile/test success yet.
+- Next: run `cargo test -p victory-hle` (and the relevant Windows target build if available), then test on the user's PikaOS/driver setup. Keep `VICTORY_INPUT_RECORD` and `VICTORY_INPUT_REPLAY` unset for normal play.
