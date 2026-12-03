@@ -17,7 +17,9 @@ the same calls with what the driver already has. Nothing in Mesa is built.
 | `keep`: unmaps leave the card's view as it was; `HIDDEN` maps are shown when revealed | The same |
 
 What was measured on an RTX 4070, drivers 580 and 615 (`nvidia/um-layer/test_layer.c`
-checks all of it):
+checks all of it; on 620.73.04 too: 0 failures, and over its first day of
+warms and some twenty play runs, shutdowns included, the kernel log held no
+NVRM or Xid line past the module's own at load):
 
 - A dma-buf of any memory type maps more than once and stays one memory with
   the card's writes; a piece of a mapping moves elsewhere with `mremap`.
