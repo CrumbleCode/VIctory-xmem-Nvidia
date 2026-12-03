@@ -106,6 +106,7 @@ mod rect;
 mod sampler;
 mod shader;
 pub mod shadow_mask;
+pub mod guarded_joins;
 pub mod sick;
 pub mod switches;
 #[cfg(all(test, windows))]
