@@ -7308,6 +7308,7 @@ impl Meter {
                 indirect = crate::two(indirect),
                 heap_buffer_passes = crate::two(picked),
                 heap_buffer_ms = crate::two(picked_ms),
+                hitches = panel::HITCHES.load(Ordering::Relaxed),
                 "frame"
             );
             let native =

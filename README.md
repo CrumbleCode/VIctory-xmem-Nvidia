@@ -150,6 +150,8 @@ path this came from). Edit under `deps/<name>`, rebuild with
 
 ## Credits
 
+This is a re-upload: the previous account got nuked. The earlier repository was CrumblePaste/VIctory-xmem-nvidia.
+
 [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz, the
 unified memory this builds on;
 [victory-linux-nvidia](https://github.com/dfmbrollins/victory-linux-nvidia) by

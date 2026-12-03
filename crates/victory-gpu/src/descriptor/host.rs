@@ -2524,7 +2524,15 @@ impl HostHeap {
                 Kin::Same => true,
                 kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
             });
-            if shown == 0 || !kept {
+            let own = std::ptr::from_ref(self) as usize;
+            // (`VICTORY_NO_NEUTRAL`: a slot that shows the tiny copy of this
+            // very texture goes on showing it.)
+            let tiny = shown == 0
+                && super::noneutral::on()
+                && super::noneutral::shows(own, index, key, self.kept_now(index).as_ref());
+            if tiny {
+                super::noneutral::COUNTS.kept.fetch_add(1, Relaxed);
+            } else if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
@@ -2533,6 +2541,9 @@ impl HostHeap {
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
+                if kept.is_some() && super::noneutral::on() {
+                    super::noneutral::want(own, index, handle, key);
+                }
                 self.keep(index, kept);
             }
             stale
@@ -2591,6 +2602,9 @@ impl HostHeap {
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        if super::noneutral::on() {
+            self.tiny_copies();
+        }
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3032,6 +3046,76 @@ impl HostHeap {
             null_buffer_view(self.at(self.raw + index));
             self.put(self.raw + index);
         }
+    }
+
+    /// The texture slot `index` views now, if one of the host's.
+    fn kept_now(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept
+            .get(index as usize)?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `VICTORY_NO_NEUTRAL` ([`super::noneutral`]): makes the tiny copies
+    /// asked for in frames before this one, of slots that still show the
+    /// neutral texture of the same record, and puts in their slots those
+    /// whose copy on the card has run.
+    fn tiny_copies(&self) {
+        use super::noneutral::{self, COUNTS};
+        use std::sync::atomic::Ordering::Relaxed;
+        let began = std::time::Instant::now();
+        let own = std::ptr::from_ref(self) as usize;
+        let still = |index: u32, handle: u64, key: u64| {
+            self.made.get(index) == Some(0) && record_key(handle) == key
+        };
+        let Some(device) = crate::host::host().map(|h| &h.device) else {
+            return;
+        };
+        let mut asked = Vec::new();
+        for want in noneutral::wanted_before(own, crate::frame::current()) {
+            let view = {
+                let _made = self.made.lock(want.index);
+                if still(want.index, want.handle, want.key) {
+                    view_at(want.key as u32, (want.key >> 32) as u32)
+                } else {
+                    None
+                }
+            };
+            match view {
+                Some(view) => asked.push((want, view)),
+                None => {
+                    COUNTS.stale.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        if !asked.is_empty() {
+            noneutral::hand(asked);
+        }
+        for m in noneutral::ready(own) {
+            let w = m.want;
+            let _made = self.made.lock(w.index);
+            let shown = still(w.index, w.handle, w.key)
+                && noneutral::stand_in_view(
+                    device,
+                    &m.tiny,
+                    m.dimension,
+                    m.format,
+                    m.mapping,
+                    self.at(w.index),
+                );
+            if !shown {
+                COUNTS.dropped.fetch_add(1, Relaxed);
+                continue;
+            }
+            #[cfg(feature = "diagnostics")]
+            note_before(w.index, 0, "tiny copy");
+            self.put(w.index);
+            noneutral::showing(own, w.index, w.key, &m.tiny);
+            self.keep(w.index, Some(m.tiny));
+            COUNTS.shown.fetch_add(1, Relaxed);
+        }
+        noneutral::frame_done(began.elapsed().as_nanos() as u64);
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
