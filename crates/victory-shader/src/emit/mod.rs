@@ -107,6 +107,7 @@ mod sampler;
 mod shader;
 pub mod shadow_mask;
 pub mod guarded_joins;
+pub mod lds_whole;
 pub mod sick;
 pub mod switches;
 #[cfg(all(test, windows))]
@@ -914,7 +915,7 @@ fn emit_program(
                 && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
     ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
         && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
-    let l = lower::lower_with_exits(
+    let l = lds_whole::with(lds_whole::applies_to(c.bytes), || lower::lower_with_exits(
         &lower::Parts {
             native,
             p,
@@ -933,7 +934,7 @@ fn emit_program(
         early_depth,
         loop_probe::applies_to(c.bytes),
         loop_probe::tag_of(c.bytes),
-    )?;
+    ))?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

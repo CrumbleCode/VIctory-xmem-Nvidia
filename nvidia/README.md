@@ -402,6 +402,7 @@ few programs without that, the translator has switches that name programs
 | Switch | What it does to the programs it names |
 |---|---|
 | `VICTORY_RETRANSLATE=<programs>:<tag>` | A translation key of their own for each tag: change the tag with any switch below and only these programs are translated again (the rest come from the cache) |
+| `VICTORY_LDS_WHOLE=face` or `=<hashes>` | The face network's programs (or those named) given 32 KiB less 512 bytes of shared memory instead of their header's size, the translator's own dwords after it: their accesses past the header's size stay in their own part (the mandy project PR #3262 gives them 32 KiB). A translation key of their own; no effect seen on 620.73's lips |
 
 `<programs>` is a comma list of the 16 hex digits run logs name shaders by,
 or `@<file>` with such hashes (a Windows path: `Z:\home\...`); several

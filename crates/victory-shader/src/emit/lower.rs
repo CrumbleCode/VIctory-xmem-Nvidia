@@ -2364,7 +2364,13 @@ impl<'a> Lower<'a> {
         let mut maybe_partial_wave = false;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // the face programs' accesses past their header's size stay in
+            // their own part, the translator's dwords after it (`lds_whole`)
+            s.lds_dwords = if super::lds_whole::on() {
+                cs.lds_bytes().max(super::lds_whole::WHOLE_BYTES)
+            } else {
+                cs.lds_bytes()
+            } / 4;
             let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
             let phi_reads_mask = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
                 !is_mask(phi.value)
