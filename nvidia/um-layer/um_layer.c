@@ -348,6 +348,9 @@ typedef struct Device {
    Map buffers; /* sparse buffers made of host-memory buffers: VkBuffer -> size + 1 */
 } Device;
 
+static VkResult submit_driver_sparse(Device *d, VkQueue queue, uint32_t count,
+                                     const VkBindSparseInfo *infos, VkFence fence);
+
 static pthread_mutex_t objects_lock = PTHREAD_MUTEX_INITIALIZER;
 /* (Defined with the pipeline counting below.) */
 static pthread_mutex_t pipes_lock;
