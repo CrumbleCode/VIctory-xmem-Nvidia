@@ -11,6 +11,8 @@ mod run;
 mod shader;
 mod translate;
 #[cfg(windows)]
+mod upscaler;
+#[cfg(windows)]
 mod warm;
 
 use std::path::PathBuf;
@@ -139,6 +141,23 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Check the upscaler chain without a title: Streamline loads and says
+    /// what this GPU supports; with --device the host device is made and
+    /// DLSS is asked to bind, and --present adds three seconds of presents
+    /// in a window of ours with stand-in depth and motion vectors. Prints
+    /// the lines; exits 1 when any of them reports a broken chain.
+    #[cfg(windows)]
+    UpscalerCheck {
+        /// Output size WIDTHxHEIGHT (default: VICTORY_OUTPUT or 2560x1440).
+        #[arg(long)]
+        output: Option<String>,
+        /// Make the host device and ask DLSS to bind to it.
+        #[arg(long)]
+        device: bool,
+        /// Present three seconds in a window of ours.
+        #[arg(long)]
+        present: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -240,6 +259,8 @@ fn main() -> Result<()> {
             used,
             these,
         } => warm::run(jobs, limit, again, used, these),
+        #[cfg(windows)]
+        Command::UpscalerCheck { output, device, present } => upscaler::run(&output, device, present),
         Command::Run {
             exe,
             unimplemented,

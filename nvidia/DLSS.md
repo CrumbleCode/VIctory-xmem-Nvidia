@@ -73,6 +73,19 @@ PROTON=/path/to/GE-Proton11-14-x86_64 \
 The fork's test config is `foxhound-nv.sh`, which sets the same switches for a
 1440p output and a 1920x1080 scene (`VICTORY_FFX_SCALE=0.75`).
 
+## Checking without the title
+
+```sh
+PROTON=/path/to/GE-Proton11-14-x86_64 ./run.sh upscaler-check   # device + three seconds of presents
+CHECK_PRESENT=0 ./run.sh upscaler-check                          # support report alone
+```
+
+Needs `VICTORY_STREAMLINE_DIR` (and `VICTORY_FIDELITYFX_DIR` for the FSR 3
+diagnostic). It prints Streamline's own support report, the device
+hand-over, DLSS's render sizes and the present result, and exits 1 when a
+printed line reports "did not load", "NOT supported", "no host D3D12
+device", "failed" or "needs". The `GAME` folder is not used by this mode.
+
 ## What was verified
 
 On the free RTX 4090 (GPU 0, driver 620.73.04, GE-Proton 11-14, 2560x1440

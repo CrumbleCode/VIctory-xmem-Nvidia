@@ -2,11 +2,11 @@
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 mode=$1; shift
 case "$mode" in
-  shaders|warm|play) ;;
+  shaders|warm|play|upscaler-check) ;;
   doctor) exec "$root/tools/doctor.sh" "$@";;
-  *) echo "usage: run.sh doctor|shaders|warm|play [VAR=value...]"; exit 1;;
+  *) echo "usage: run.sh doctor|shaders|warm|upscaler-check|play [VAR=value...]"; exit 1;;
 esac
-if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
+if [ "$mode" != upscaler-check ] && [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
 if [ -z "${EXE:-}" ]; then
   if [ -f "$root/target/x86_64-pc-windows-msvc/release/victory.exe" ]; then
     exe="$root/target/x86_64-pc-windows-msvc/release/victory.exe"
@@ -139,6 +139,8 @@ case "$mode" in
   warm) args=(warm --used); if [ "${WARM_AGAIN:-0}" = 1 ]; then args+=(--again); fi
     if [ -n "${WARM_LIMIT:-}" ]; then args+=(--limit "$WARM_LIMIT"); fi;;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
+  upscaler-check) args=(upscaler-check --device --output "${VICTORY_OUTPUT:-2560x1440}")
+    if [ "${CHECK_PRESENT:-1}" = 1 ]; then args+=(--present); fi;;
 esac
 exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"

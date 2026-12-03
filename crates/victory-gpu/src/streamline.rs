@@ -3111,7 +3111,7 @@ pub(crate) fn resizing() {
     }
 }
 
-/// The upscaler check: Streamline, DLSS and DLSS Frame Generation on
+/// `victory upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
 /// this PC, without the title. Always: the library loads (signature,
 /// `slInit`) and says what this GPU supports. With `device`: the host device
 /// is made and handed over (versions, the queue through the device proxy
