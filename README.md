@@ -28,26 +28,29 @@ public way to put driver memory at an address of the title's choosing, which
 is why this is Linux only. Details and measurements:
 [nvidia/README.md](nvidia/README.md).
 
-## Status (2026-12-01)
+## Status (2026-12-04)
 
 About 14-17 fps at 2560x1440 (Series X profile, ray tracing on), steady for
 hours, on the one machine tested: Ryzen 7 5800X, 32 GB, RTX 4070 12 GB,
-Ubuntu 24.04, NVIDIA 615.71.09 with the open kernel modules. Not in that:
-the decal heaps' defragmentation, left out on NVIDIA (15-21 ms of the card a
-frame); one compute program that still needs waves of 64 lanes; and four
-ray-traced sun shadow pipelines that NVIDIA's compiler takes over 45 s for.
-In the prologue the card is the limit there, not the processor: it has work
-queued 84-96 % of every frame, and no thread of ours or the title's takes a
-whole core (the submitting thread 9-15 ms of a 55-77 ms frame). The title's
-ray-traced light costs some 10 ms a frame (13.6-15.1 frames a second with
-it, 16.1-18.5 without: `VICTORY_BVH_BUILDER=0`).
+Ubuntu 24.04, NVIDIA 615.71.09 with the open kernel modules. The decal
+heaps' defragmentation runs since 2026-12-04, and small textures take 4 KiB
+multiples instead of 64 KiB (about 1 GB more room for textures, a half to
+three quarters fewer surfaces shown grey while their textures wait:
+`VICTORY_POOL_SMALL=0` turns it off). Not in that: one compute program that
+still needs waves of 64 lanes; and four ray-traced sun shadow pipelines that
+NVIDIA's compiler takes over 45 s for. In the prologue the card is the limit
+there, not the processor: it has work queued 84-96 % of every frame, and no
+thread of ours or the title's takes a whole core (the submitting thread 9-15
+ms of a 55-77 ms frame). The title's ray-traced light costs some 10 ms a
+frame (13.6-15.1 frames a second with it, 16.1-18.5 without:
+`VICTORY_BVH_BUILDER=0`).
 
 ## Tested on
 
 One machine: Ryzen 7 5800X, 32 GB RAM, RTX 4070 12 GB (Ada), Linux Mint /
-Ubuntu 24.04 base under X11 (Cinnamon), NVIDIA 620.73.04 (since 2026-12-03;
-615.71.09 before) with the open kernel modules, GE-Proton 11-15, 2560x1440.
-Nothing else has been run here yet.
+Ubuntu 24.04 base under X11 (Cinnamon), NVIDIA 615.71.09 (620.73.04 tried on
+2026-12-03, see the lips below) with the open kernel modules, GE-Proton
+11-15, 2560x1440. Nothing else has been run here yet.
 
 `./run.sh doctor` checks a machine against this (driver, kernel modules,
 Resizable BAR, Vulkan extensions, card, Proton, RAM, disk, desktop) and says
