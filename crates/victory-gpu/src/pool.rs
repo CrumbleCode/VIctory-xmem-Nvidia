@@ -973,7 +973,9 @@ fn texture_blocks_most() -> u64 {
         let nvidia = host.is_some_and(|h| h.nvidia());
         let default_mb = default_texture_pool_mb(
             nvidia,
-            host.and_then(|h| h.video_memory()).map(|memory| memory[0] >> 20),
+            host.and_then(|h| h.video_memory())
+                .map(|memory| memory[0] >> 20)
+                .filter(|&mb| mb > 0),
         );
         let mb = std::env::var("VICTORY_TEXTURE_POOL_MB")
             .ok()
