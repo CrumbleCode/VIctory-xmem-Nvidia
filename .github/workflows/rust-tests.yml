@@ -46,3 +46,9 @@ jobs:
 
       - name: Test fence write synchronization
         run: cargo test --locked -p victory-gpu a_write_at_the_fence_address_sets_waiting_events
+
+      - name: Test VRAM-scaled texture pool default
+        run: cargo test --locked -p victory-gpu default_texture_pool_scales_with_local_vram
+
+      - name: Test VRAM-scaled render-target reserve
+        run: cargo test --locked -p victory-gpu render_target_reserve_scales_with_local_vram
