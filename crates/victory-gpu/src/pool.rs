@@ -957,19 +957,24 @@ pub(crate) fn allocation_info(
 /// The cap avoids the holes between live textures that once left the card
 /// without room for allocations made every frame. Scaling the default keeps
 /// the same share on 8 GB cards instead of reserving the full 1,536 MB.
+fn default_texture_pool_mb(nvidia: bool, local_budget_mb: Option<u64>) -> u64 {
+    if nvidia {
+        local_budget_mb.unwrap_or(12 * 1024) / 8
+    } else {
+        0
+    }
+    .min(1536)
+}
+
 fn texture_blocks_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let host = crate::host::host();
         let nvidia = host.is_some_and(|h| h.nvidia());
-        let default_mb = if nvidia {
-            host.and_then(|h| h.video_memory())
-                .map(|memory| (memory[0] >> 20) / 8)
-                .unwrap_or(1536)
-                .min(1536)
-        } else {
-            0
-        };
+        let default_mb = default_texture_pool_mb(
+            nvidia,
+            host.and_then(|h| h.video_memory()).map(|memory| memory[0] >> 20),
+        );
         let mb = std::env::var("VICTORY_TEXTURE_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1092,6 +1097,15 @@ pub(crate) unsafe fn texture_with_growth(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_texture_pool_scales_with_local_vram() {
+        assert_eq!(super::default_texture_pool_mb(true, Some(8 * 1024)), 1024);
+        assert_eq!(super::default_texture_pool_mb(true, Some(12 * 1024)), 1536);
+        assert_eq!(super::default_texture_pool_mb(true, Some(16 * 1024)), 1536);
+        assert_eq!(super::default_texture_pool_mb(true, None), 1536);
+        assert_eq!(super::default_texture_pool_mb(false, Some(8 * 1024)), 0);
+    }
+
     use super::*;
 
     #[test]
