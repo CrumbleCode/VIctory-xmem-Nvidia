@@ -1839,13 +1839,18 @@ fn room_said(
 /// for the original measurements. The settling threshold below is clamped
 /// to this reserve so it cannot prevent the room from ever being released.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept(budget: Option<u64>) -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
-    let most = budget
+fn targets_room_limit(budget: Option<u64>) -> u64 {
+    budget
         .filter(|&budget| budget > 0)
         .map(|budget| budget / 4)
         .unwrap_or(3 << 30)
-        .min(3 << 30);
+        .min(3 << 30)
+}
+
+#[cfg(windows)]
+pub(crate) fn targets_room_kept(budget: Option<u64>) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let most = targets_room_limit(budget);
     let settle = 20000;
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1]
@@ -3981,6 +3986,14 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn render_target_reserve_scales_with_local_vram() {
+        assert_eq!(targets_room_limit(Some(8 << 30)), 2 << 30);
+        assert_eq!(targets_room_limit(Some(12 << 30)), 3 << 30);
+        assert_eq!(targets_room_limit(Some(16 << 30)), 3 << 30);
+        assert_eq!(targets_room_limit(None), 3 << 30);
+    }
 
     /// The room kept for render targets is let go once they settle above
     /// the floor, and kept again only for 64 MiB of growth over the most
