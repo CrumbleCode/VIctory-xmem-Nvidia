@@ -630,6 +630,10 @@ struct Snapshot {
     output_size: [u32; 2],
     render_size: [u32; 2],
     upscaler: &'static Upscaler,
+    /// DLSS upscaling now: its mode's name (the render size is `render_size`).
+    dlss: Option<&'static str>,
+    /// Frame generation now: kind, multiplier asked, frames shown for each rendered one.
+    framegen: Option<(&'static str, u32, u32)>,
     mode_tag: String,
     proc_cpu_pct: f64,
     proc_cores: f64,
@@ -958,7 +962,9 @@ impl GdiSurface {
             COL_BG,
         );
 
-        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
+        // With frame generation, the head counts the frames shown (rendered x shown for each).
+        let shown = s.framegen.map_or(1, |(_, _, per)| per.max(1));
+        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps * f64::from(shown), s.ms);
         self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
         // The size the title renders at, the output size, and what scales it;
         // just the size when it renders at the output size.
@@ -971,14 +977,25 @@ impl GdiSurface {
                 format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
             }
         };
+        let dlss_name = s.dlss.map(|mode| format!("DLSS {mode}"));
+        let fg = match s.framegen {
+            Some((kind, _, per)) if per > 1 => {
+                format!("FG:{kind} x{per} ({:.0} rendered)", s.fps)
+            }
+            Some((kind, asked, _)) => format!("FG:{kind} x{asked} waiting"),
+            None => "FG:OFF".to_owned(),
+        };
         let badge = if compact {
-            format!("{} | FG:OFF", sizes(s.upscaler.short))
+            format!(
+                "{} | {fg}",
+                sizes(dlss_name.as_deref().unwrap_or(s.upscaler.short))
+            )
         } else {
             format!(
-                "VIctory {} | {} | {} | FG:OFF",
+                "VIctory {} | {} | {} | {fg}",
                 env!("VICTORY_BUILD"),
                 s.mode_tag,
-                sizes(s.upscaler.name)
+                sizes(dlss_name.as_deref().unwrap_or(s.upscaler.name))
             )
         };
         self.text(
@@ -1695,6 +1712,7 @@ impl Panel {
             "xmem".to_owned()
         };
         let upscaler = upscaler();
+        let dlss = crate::streamline::panel_dlss();
 
         let bars_start = self.frame_times_ms.len().saturating_sub(GRAPH_BARS);
         let bars_ms: Vec<f32> = self
@@ -1715,8 +1733,10 @@ impl Panel {
                 .last_hitch
                 .map(|(hms, at)| (hms, now.saturating_duration_since(at).as_secs())),
             output_size: self.output_size,
-            render_size: upscaler.render_size(self.output_size),
+            render_size: dlss.map_or(upscaler.render_size(self.output_size), |(_, size)| size),
             upscaler,
+            dlss: dlss.map(|(mode, _)| mode),
+            framegen: crate::streamline::panel_framegen(),
             mode_tag,
             proc_cpu_pct: self.cpu.proc_pct,
             proc_cores: self.cpu.proc_cores,
@@ -1952,6 +1972,8 @@ mod tests {
                     short: "Built in",
                 }
             },
+            dlss: None,
+            framegen: None,
             mode_tag: "xmem RT".to_owned(),
             proc_cpu_pct: if stress { 97.0 } else { 52.0 },
             proc_cores: if stress { 15.6 } else { 4.1 },

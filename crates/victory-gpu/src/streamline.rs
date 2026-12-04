@@ -2083,6 +2083,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
+    PANEL_DLSS_RENDER.store((u64::from(camera.render[0]) << 32) | u64::from(camera.render[1]), Relaxed);
+    PANEL_DLSS_MODE.store(recorded.mode, Relaxed);
+    PANEL_DLSS_AT_MS.store(panel_clock_ms(), Relaxed);
     if recorded.over_budget {
         OVER_BUDGET.fetch_add(1, Relaxed);
         if OVER_BUDGET_ALL.fetch_add(1, Relaxed) == 0 {
@@ -2635,12 +2638,38 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
+    // A present with no new upscaling in front of it, in the middle of the scene (the title
+    // presents again before its next upscaling is submitted): switching frame generation off
+    // there and on at the next one restarted it every few frames, so it showed one frame a
+    // present most of the time. Up to `VICTORY_FRAMEGEN_GRACE` presents in a row (8 unless
+    // set; 0: as before) keep it on with the last upscaling's tags; a menu or a load, longer
+    // than that, still switches it off. (Not with snapshots: theirs may be retired.)
+    static MISSES: AtomicU32 = AtomicU32::new(0);
+    static GRACE: OnceLock<u32> = OnceLock::new();
+    let grace = *GRACE.get_or_init(|| {
+        std::env::var("VICTORY_FRAMEGEN_GRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8)
+    });
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+        match latest.as_ref() {
+            Some(n) if n.id > PRESENTED_ID.load(Relaxed) => {
+                MISSES.store(0, Relaxed);
+                Some((n.id, n.depth.clone(), n.motion.clone(), n.camera))
+            }
+            Some(n)
+                if calls.framegen_on
+                    && !matches!(n.depth, Source::Snapshot(..))
+                    && !matches!(n.motion, Source::Snapshot(..))
+                    && MISSES.fetch_add(1, Relaxed) < grace =>
+            {
+                let held = FG_HELD.fetch_add(1, Relaxed) + 1;
+                if held == 1 || held.is_multiple_of(500) {
+                    tracing::info!(held, grace, "DLSS Frame Generation: kept on over a present without a new upscaling (the last one's tags)");
+                }
+                Some((n.id, n.depth.clone(), n.motion.clone(), n.camera))
+            }
+            _ => None,
+        }
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut snapshot = None;
@@ -2899,6 +2928,8 @@ static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
 const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
+/// Presents frame generation was kept on over without a new upscaling ([`present_begins`]).
+static FG_HELD: AtomicU64 = AtomicU64::new(0);
 
 fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
@@ -2929,6 +2960,38 @@ pub(crate) fn framegen_kind() -> Option<&'static str> {
 pub(crate) fn set_framegen(times: u32) {
     FG_WANTED.store(if times == 0 { 0 } else { times.clamp(2, 6) }, Relaxed);
     tracing::info!(times, kind = framegen_kind().unwrap_or("none"), "frame generation: asked from the settings menu");
+}
+
+/// The stats panel: the last DLSS upscaling (render size, mode) and when it was recorded.
+static PANEL_DLSS_RENDER: AtomicU64 = AtomicU64::new(0);
+static PANEL_DLSS_MODE: AtomicU32 = AtomicU32::new(0);
+static PANEL_DLSS_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn panel_clock_ms() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    // +1: 0 means "never".
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// For the stats panel: DLSS's mode name and render size when it upscaled within the last
+/// second (`None`: the title's own upscaler, or a menu or load without an upscaling).
+pub(crate) fn panel_dlss() -> Option<(&'static str, [u32; 2])> {
+    let at = PANEL_DLSS_AT_MS.load(Relaxed);
+    if at == 0 || panel_clock_ms().saturating_sub(at) > 1000 {
+        return None;
+    }
+    let packed = PANEL_DLSS_RENDER.load(Relaxed);
+    Some((plan::sl_mode_name(PANEL_DLSS_MODE.load(Relaxed)), [(packed >> 32) as u32, packed as u32]))
+}
+
+/// For the stats panel: frame generation's kind and multiplier, as asked (`wanted`) and as
+/// Streamline last reported it (`shown`, frames shown for each one rendered); `None`: off.
+pub(crate) fn panel_framegen() -> Option<(&'static str, u32, u32)> {
+    match framegen_reading() {
+        FramegenReading::Off => None,
+        FramegenReading::Fsr => Some(("FSR3", 2, 2)),
+        FramegenReading::Dlss(per) => Some(("DLSS", framegen_wanted(), per.unwrap_or(1).max(1))),
+    }
 }
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
