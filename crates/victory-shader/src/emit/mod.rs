@@ -530,9 +530,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 /// The compute programs run as two console lanes a thread ([`two_lanes_a_thread`]), by the
-/// start of their containers' hashes: the decal heap's defragmenter, whose two console waves
-/// a group are four host waves that meet about 75 times otherwise.
-const TWO_LANES: [&str; 1] = ["02384a60fda6f2d0"];
+/// start of their containers' hashes: the decal heap's defragmenter in its two builds, whose
+/// two console waves a group are four host waves that meet about 75 times otherwise. As four
+/// meeting waves both give, on heaps where the console's result does not depend on how the
+/// waves take turns, another one than the console's (wave64_reference's card test, with
+/// `VICTORY_WAVE_PAIRS=0`); two lanes a thread, both give the console's.
+const TWO_LANES: [&str; 2] = ["02384a60fda6f2d0", "22338086ea4c5364"];
 
 /// Whether `container` is taken as two console lanes a thread: one of [`TWO_LANES`], or of the
 /// hashes `VICTORY_WAVE_PAIRS=<hash>,...` names instead (`0`: none). Part of the translation:
