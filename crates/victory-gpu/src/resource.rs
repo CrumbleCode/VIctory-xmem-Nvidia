@@ -1832,8 +1832,9 @@ fn room_said(
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
 /// not made yet: one quarter of the reported local-memory budget, capped at
-/// 3,072 MB, less what such copies hold now. On an 8 GB card this keeps at
-/// most 2,048 MB; on a 12 GB card, 3,072 MB.
+/// 3,072 MB, less what such copies hold now. With no reported budget, assume
+/// 8 GB and keep at most 2,048 MB; on an 8 GB card the same reserve applies,
+/// and on a 12 GB card it is 3,072 MB.
 ///
 /// The reserve follows the budget rather than assuming the 12 GB card used
 /// for the original measurements. The settling threshold below is clamped
