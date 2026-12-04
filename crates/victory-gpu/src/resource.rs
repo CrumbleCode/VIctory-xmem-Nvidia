@@ -1864,7 +1864,13 @@ pub(crate) fn targets_room_kept(budget: Option<u64>) -> u64 {
     });
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let was = *state;
-    *state = targets_room_step(was, targets, crate::host::now_ms(), targets_settled_floor(most), settle);
+    *state = targets_room_step(
+        was,
+        targets,
+        crate::host::now_ms(),
+        targets_settled_floor(most),
+        settle,
+    );
     if state.let_go && !was.let_go {
         tracing::info!(targets_mb = targets >> 20, "room kept for render targets let go: they stopped growing");
     } else if was.let_go && !state.let_go {
@@ -2552,7 +2558,14 @@ pub(crate) fn let_go_idle() {
                 .filter(|b| !b.draining)
                 .map(|b| crate::pool::BLOCK.saturating_sub(b.staying()))
                 .sum();
-            crate::host::vram_plan(budget, used, targets_room_kept(Some(budget)), coming_back, free, open)
+            crate::host::vram_plan(
+                budget,
+                used,
+                targets_room_kept(Some(budget)),
+                coming_back,
+                free,
+                open,
+            )
         }
         None => {
             let (idle_ms, room) = crate::host::vram_keep(0, 0);
