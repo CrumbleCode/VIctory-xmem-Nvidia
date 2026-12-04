@@ -663,6 +663,9 @@ struct Reclaim {
     leaving: AtomicBool,
     /// Placed at a multiple of less than 64 KiB ([`SMALL`]).
     small: bool,
+    /// A small texture at a 64 KiB multiple for want of a block of its kind:
+    /// its bytes at a 4 KiB multiple ([`WIDE_FOR_WANT`]), else 0.
+    small_bytes: u64,
 }
 
 struct Methods([*const (); 3]);
@@ -718,6 +721,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             if gone.small {
                 counted_small(gone.piece.len, false);
+            }
+            if gone.small_bytes != 0 {
+                counted_wide_for_want(gone.piece.len, gone.small_bytes, false);
             }
             let now = now();
             let mut pool = lock(&TEXTURES);
@@ -921,13 +927,14 @@ pub(crate) fn leaving(texture: &ID3D12Resource) {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: bool) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: bool, small_bytes: u64) {
     let made = Box::into_raw(Box::new(Reclaim {
         methods: &RECLAIM.0,
         references: AtomicU32::new(1),
         piece,
         leaving: AtomicBool::new(false),
         small,
+        small_bytes,
     }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -1070,6 +1077,51 @@ pub(crate) fn small() -> [u64; 6] {
     [n, at4k >> 20, at64k >> 20, no_saving, refused, no_block]
 }
 
+/// Small textures at a 64 KiB multiple now for want of a block of their
+/// kind with room: how many, their bytes, and their bytes at 4 KiB multiples.
+static WIDE_FOR_WANT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn counted_wide_for_want(len: u64, small_bytes: u64, made: bool) {
+    for (n, by) in WIDE_FOR_WANT.iter().zip([1, len, small_bytes]) {
+        if made {
+            n.fetch_add(by, Ordering::Relaxed);
+        } else {
+            n.fetch_sub(by, Ordering::Relaxed);
+        }
+    }
+}
+
+/// [`WIDE_FOR_WANT`] for the texture-blocks line: how many, and the MiB they
+/// take more than at 4 KiB multiples.
+pub(crate) fn wide_for_want() -> [u64; 2] {
+    let [n, wide, small] = WIDE_FOR_WANT.each_ref().map(|n| n.load(Ordering::Relaxed));
+    [n, wide.saturating_sub(small) >> 20]
+}
+
+/// The texture blocks now, of small pieces and of wide ones: how many hold
+/// something, the MiB their textures hold, and the MiB free in them (pieces
+/// resting counted free); and how many blocks are empty.
+pub(crate) fn census() -> ([[u64; 3]; 2], u64) {
+    let pool = lock(&TEXTURES);
+    let mut kinds = [[0u64; 3]; 2];
+    let mut empty = 0;
+    for b in pool.blocks.iter().flatten() {
+        if b.out == 0 {
+            empty += 1;
+            continue;
+        }
+        let kind = &mut kinds[usize::from(!b.small)];
+        kind[0] += 1;
+        kind[1] += b.out;
+        kind[2] += BLOCK.saturating_sub(b.out);
+    }
+    for kind in &mut kinds {
+        kind[1] >>= 20;
+        kind[2] >>= 20;
+    }
+    (kinds, empty)
+}
+
 /// Whether a texture the host places at 4 KiB multiples (`small` bytes) takes
 /// less there than at 64 KiB multiples (`wide` bytes): not when the host pads
 /// it to its 64 KiB size, nor when it fills its 64 KiB anyway. Equal sizes are
@@ -1173,11 +1225,13 @@ pub(crate) unsafe fn texture_with_growth(
         &mut dropped,
         || texture_block(device),
     );
+    let mut small_bytes = 0;
     if taken.is_none() && small && small_apart() {
         // No block of small pieces with room, and none to make or empty: at a
         // multiple of 64 KiB in the others, as with the switch off (it is
         // turned on while every block is taken, say).
         SMALL_KEPT_WIDE[2].fetch_add(1, Ordering::Relaxed);
+        small_bytes = info.SizeInBytes.next_multiple_of(4 << 10);
         d.Alignment = 0;
         info = allocation_info(device, d);
         if info.SizeInBytes == u64::MAX {
@@ -1214,7 +1268,10 @@ pub(crate) unsafe fn texture_with_growth(
             if small {
                 counted_small(piece.len, true);
             }
-            give_back_with(&made, piece, small);
+            if small_bytes != 0 {
+                counted_wide_for_want(piece.len, small_bytes, true);
+            }
+            give_back_with(&made, piece, small, small_bytes);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
