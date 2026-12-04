@@ -99,3 +99,16 @@ This is the durable handoff for future agent sessions. Read it before investigat
 ### 2026-12-03 — handoff refresh
 - Reconciled the earlier handoff with the merged GUI/package work, Proton selector, PR #4 GPU changes, upstream input tape merge, local Off fast path, Windows Rust CI result, and current run.conf.
 - Corrected old statements that incorrectly left the GUI on a feature branch and described Group 1.1 CI as unverified.
+
+
+## PR #9 integration and safety follow-up — 2026-12-04
+
+- Upstream PR #9, "Keeping up 4.12.", is integrated on dedicated branch pr9-safety-vram-tuning, based on GitHub's test merge commit of PR #9 into current main (0ce4dbfd7e40386fcdf2ca013d2a0188bb8fce52). This preserves local main-only changes while carrying upstream shader/GPU work.
+- Draft PR #10: https://github.com/lukibubi123-create/xmem-Nvidia/pull/10. Do not merge until Windows CI and review finish.
+- Texture upload safety: GpuWritten::leaves_title_levels() keeps title-memory uploads eligible when a complete copy is only recorded, not submitted. submitted_whole_from() verifies relevant levels were actually submitted before allowing a full recorded mask to suppress an upload. Regression test: an_unsubmitted_whole_copy_does_not_hide_the_title_upload.
+- Fence safety: queue::Written::write() routes overlapping live fence-value writes through fence::write(). The latter updates AtomicU64 under the fence waiters lock, handles 8-byte and low/high 4-byte writes, and signals reached waiters. Other mapped title-memory writes remain unchanged. Regression test: a_write_at_the_fence_address_sets_waiting_events.
+- VRAM defaults: NVIDIA texture-pool default is one eighth of reported local-memory budget, capped at 1,536 MB (8 GB -> about 1,024 MB; 12 GB -> 1,536 MB). VICTORY_TEXTURE_POOL_MB remains an explicit override; 0 still means no limit.
+- Render-target reserve: one quarter of reported local-memory budget, capped at 3,072 MB (8 GB -> 2,048 MB; 12 GB -> 3,072 MB). VICTORY_TARGETS_SETTLED_MB default remains 1,024 MB but is clamped to the current reserve. VICTORY_VRAM_BUDGET_MB remains an optional budget ceiling, not a hardcoded 9,216 MB default.
+- Pure tests cover the 8/12/16 GB scaling defaults. .github/workflows/rust-tests.yml now runs victory-hle and victory-shader tests, plus targeted victory-gpu texture, fence, texture-pool, and render-target-reserve tests on Windows.
+- At handoff time, CI run for head a724e1b38a1648e652d4ddbe6f929590be94fcba had started (run ID 47335394877) and was still in progress. Recheck after latest workflow commit a724e1b38a1648e652d4ddbe6f929590be94fcba if run status is stale.
+- No target-machine runtime validation is claimed. Wave64 correctness/performance, fence behavior under real D3D12 queues, texture upload correctness, and 8 GB memory pressure still need testing on PikaOS with driver 620.
