@@ -7362,7 +7362,7 @@ impl Meter {
                 let [emptied, emptied_bytes, aged, aged_bytes, idle_bytes] =
                     [0, 1, 2, 3, 4].map(|i| crate::resource::LET_GO_FOR[i].load(Ordering::Relaxed));
                 let [in_holes, no_hole] = crate::pool::in_holes();
-                let [small_n, small_4k, small_64k, small_no_saving, small_refused] = crate::pool::small();
+                let [small_n, small_4k, small_64k, same, refused, no_block] = crate::pool::small();
                 tracing::info!(
                     "texture blocks: {blocks} alive, {draining} being emptied ({leaving} of them with nothing left but what \
                          the card still runs), {gone} given back to the card since the start, {refilled} taken into use again for \
@@ -7371,8 +7371,8 @@ impl Meter {
                          without room, since the start {in_holes} textures put in free space of blocks already made, {no_hole} \
                          found none; room line {}% of the budget, {}% with texture blocks' free space taken off; \
                          small textures at 4 KiB multiples (VICTORY_POOL_SMALL): {small_n}, {small_4k} MB, {small_64k} MB \
-                         at 64 KiB multiples; kept at 64 KiB since the start: {small_no_saving} for no saving, \
-                         {small_refused} refused 4 KiB",
+                         at 64 KiB multiples; kept at 64 KiB since the start: {same} for no saving, {refused} \
+                         refused 4 KiB, {no_block} without a block of their kind",
                     emptied_bytes >> 20,
                     aged_bytes >> 20,
                     idle_bytes >> 20,

@@ -333,7 +333,9 @@ impl<B: Clone> Pool<B> {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, b)| {
-                    let b = b.as_ref().filter(|b| b.small == small || b.free.whole(BLOCK))?;
+                    let b = b
+                        .as_ref()
+                        .filter(|b| b.small == small || b.free.whole(BLOCK))?;
                     Some((b.made, i))
                 })
                 .collect();
@@ -620,11 +622,20 @@ pub(crate) fn staging(
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let mut dropped = Vec::new();
-    let taken = lock(&STAGING).take_piece(bytes, 512, false, now(), Ripe::ALL, true, &mut dropped, || {
-        let (buffer, data) = host.texture_staging(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    });
+    let taken = lock(&STAGING).take_piece(
+        bytes,
+        512,
+        false,
+        now(),
+        Ripe::ALL,
+        true,
+        &mut dropped,
+        || {
+            let (buffer, data) = host.texture_staging(BLOCK)?;
+            crate::host::name(&buffer, || "staging of textures (a block)".into());
+            Some(Upload(buffer, data))
+        },
+    );
     for old in dropped {
         crate::host::retire(old);
     }
@@ -1038,16 +1049,19 @@ fn counted_small(len: u64, made: bool) {
 }
 
 /// Textures asked at 4 KiB that stayed at 64 KiB, since the start: those the
-/// host gave 4 KiB but no saving ([`small_pays`]), and those it refused 4 KiB
-/// (most of these have a top level past 64 KiB, never small).
-static SMALL_KEPT_WIDE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// host gave 4 KiB but no saving ([`small_pays`]), those it refused 4 KiB
+/// (most of these have a top level past 64 KiB, never small), and those that
+/// found no block of small pieces with room.
+static SMALL_KEPT_WIDE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// [`SMALL`] and [`SMALL_KEPT_WIDE`] for the texture-blocks line: count, MiB at
-/// 4 KiB, MiB at 64 KiB; kept at 64 KiB for no saving, refused 4 KiB.
-pub(crate) fn small() -> [u64; 5] {
+/// 4 KiB, MiB at 64 KiB; kept at 64 KiB for no saving, refused 4 KiB, no block.
+pub(crate) fn small() -> [u64; 6] {
     let [n, at4k, at64k] = SMALL.each_ref().map(|n| n.load(Ordering::Relaxed));
-    let [no_saving, refused] = SMALL_KEPT_WIDE.each_ref().map(|n| n.load(Ordering::Relaxed));
-    [n, at4k >> 20, at64k >> 20, no_saving, refused]
+    let [no_saving, refused, no_block] = SMALL_KEPT_WIDE
+        .each_ref()
+        .map(|n| n.load(Ordering::Relaxed));
+    [n, at4k >> 20, at64k >> 20, no_saving, refused, no_block]
 }
 
 /// Whether a texture the host places at 4 KiB multiples (`small` bytes) takes
@@ -1055,7 +1069,9 @@ pub(crate) fn small() -> [u64; 5] {
 /// it to its 64 KiB size, nor when it fills its 64 KiB anyway. Equal sizes are
 /// the rule (NVIDIA 615 asks 1 KiB of small textures, unpadded).
 fn small_pays(small: u64, wide: u64) -> bool {
-    small != u64::MAX && wide != u64::MAX && small.next_multiple_of(4 << 10) < wide.next_multiple_of(64 << 10)
+    small != u64::MAX
+        && wide != u64::MAX
+        && small.next_multiple_of(4 << 10) < wide.next_multiple_of(64 << 10)
 }
 
 /// The first small textures' sizes at 4 KiB and at 64 KiB, in the log.
@@ -1069,6 +1085,32 @@ fn said_small(small: u64, wide: u64, wide_alignment: u64) {
             "a small texture: bytes at a 4 KiB multiple, and at its own alignment (VICTORY_POOL_SMALL)"
         );
     }
+}
+
+/// A new block of texture memory, resident, or none.
+fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of texture memory");
+    }
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident(h)
+    {
+        tracing::warn!(error = %e, "a block of texture memory is not resident");
+        return None;
+    }
+    heap
 }
 
 pub(crate) unsafe fn texture_with_growth(
@@ -1109,13 +1151,13 @@ pub(crate) unsafe fn texture_with_growth(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    let small = d.Alignment != 0;
+    let mut small = d.Alignment != 0;
     let mut dropped = Vec::new();
     // Past [`texture_blocks_most`] a texture is an allocation of its own:
     // the pool's blocks come back only when every piece has gone, and that
     // one comes back when it goes.
     let grow = grow && (lock(&TEXTURES).blocks() as u64) < texture_blocks_most();
-    let taken = lock(&TEXTURES).take_piece(
+    let mut taken = lock(&TEXTURES).take_piece(
         info.SizeInBytes,
         info.Alignment.max(1),
         small && small_apart(),
@@ -1123,31 +1165,30 @@ pub(crate) unsafe fn texture_with_growth(
         Ripe::now(),
         grow,
         &mut dropped,
-        || {
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: BLOCK,
-                Properties: D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    ..Default::default()
-                },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain creation.
-            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, "no block of texture memory");
-            }
-            if let Some(h) = &heap
-                && let Err(e) = crate::host::resident(h)
-            {
-                tracing::warn!(error = %e, "a block of texture memory is not resident");
-                return None;
-            }
-            heap
-        },
+        || texture_block(device),
     );
+    if taken.is_none() && small && small_apart() {
+        // No block of small pieces with room, and none to make or empty: at a
+        // multiple of 64 KiB in the others, as with the switch off (it is
+        // turned on while every block is taken, say).
+        SMALL_KEPT_WIDE[2].fetch_add(1, Ordering::Relaxed);
+        d.Alignment = 0;
+        info = allocation_info(device, d);
+        if info.SizeInBytes == u64::MAX {
+            return None;
+        }
+        small = false;
+        taken = lock(&TEXTURES).take_piece(
+            info.SizeInBytes,
+            info.Alignment.max(1),
+            false,
+            now(),
+            Ripe::now(),
+            grow,
+            &mut dropped,
+            || texture_block(device),
+        );
+    }
     for old in dropped {
         let_go(old);
     }
@@ -1231,8 +1272,17 @@ mod tests {
         let mut dropped = Vec::new();
         let mut take = |pool: &mut Pool<u32>, len: u64, small: bool, now: u64, made: u32| {
             let align = if small { 4096 } else { 64 << 10 };
-            pool.take_piece(len, align, small, now, Ripe::ALL, true, &mut dropped, || Some(made))
-                .map(|(piece, memory, _)| (piece, memory))
+            pool.take_piece(
+                len,
+                align,
+                small,
+                now,
+                Ripe::ALL,
+                true,
+                &mut dropped,
+                || Some(made),
+            )
+            .map(|(piece, memory, _)| (piece, memory))
         };
         let (a, a_mem) = take(&mut pool, 20 << 10, true, 0, 1).unwrap();
         let (b, b_mem) = take(&mut pool, 64 << 10, false, 0, 2).unwrap();
@@ -1248,7 +1298,10 @@ mod tests {
         let (e, _) = take(&mut pool, 64 << 10, false, REST + 1, 5).unwrap();
         assert_eq!(e.block(), a.block(), "the emptied block takes a wide piece");
         let (f, _) = take(&mut pool, 20 << 10, true, REST + 1, 6).unwrap();
-        assert!(f.block() != a.block() && f.block() != b.block(), "and is wide now");
+        assert!(
+            f.block() != a.block() && f.block() != b.block(),
+            "and is wide now"
+        );
     }
 
     #[test]
