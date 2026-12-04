@@ -45,4 +45,4 @@ jobs:
         run: cargo test --locked -p victory-gpu an_unsubmitted_whole_copy_does_not_hide_the_title_upload
 
       - name: Test fence write synchronization
-        run: cargo test --locked -p victory-gpu a_write_at_the_fence_address_sets_waiting_events -p victory-shader
+        run: cargo test --locked -p victory-gpu a_write_at_the_fence_address_sets_waiting_events
