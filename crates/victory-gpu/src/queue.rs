@@ -675,9 +675,6 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
     }
 }
 
-/// The queue methods by their slot in older titles' queues (the 2020-era
-/// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
-/// then console ones).
 /// The queue suspended and resumed (newer titles' 0xb8 and 0xc0), as a
 /// title does when the system suspends it (it lost focus, or is
 /// constrained): nothing to stop on the host, where the queue's work is
@@ -695,6 +692,9 @@ extern "system" fn resume_x(_: This, _: usize) -> HRESULT {
     S_OK
 }
 
+/// The queue methods by their slot in older titles' queues (the 2020-era
+/// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
+/// then console ones).
 const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
