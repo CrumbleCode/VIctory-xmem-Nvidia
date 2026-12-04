@@ -959,7 +959,7 @@ pub(crate) fn allocation_info(
 /// the same share on 8 GB cards instead of reserving the full 1,536 MB.
 fn default_texture_pool_mb(nvidia: bool, local_budget_mb: Option<u64>) -> u64 {
     let mb = if nvidia {
-        local_budget_mb.unwrap_or(12 * 1024) / 8
+        local_budget_mb.unwrap_or(8 * 1024) / 8
     } else {
         0
     };
@@ -1104,7 +1104,7 @@ mod tests {
         assert_eq!(super::default_texture_pool_mb(true, Some(8 * 1024)), 1024);
         assert_eq!(super::default_texture_pool_mb(true, Some(12 * 1024)), 1536);
         assert_eq!(super::default_texture_pool_mb(true, Some(16 * 1024)), 1536);
-        assert_eq!(super::default_texture_pool_mb(true, None), 1536);
+        assert_eq!(super::default_texture_pool_mb(true, None), 1024);
         assert_eq!(super::default_texture_pool_mb(false, Some(8 * 1024)), 0);
     }
 
