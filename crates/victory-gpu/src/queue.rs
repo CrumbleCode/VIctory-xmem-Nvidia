@@ -354,16 +354,19 @@ impl Written {
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
-        // SAFETY: the title names writable GPU memory (unified with ours).
-        unsafe {
-            if bytes == 4 {
-                at.cast::<u32>().write_unaligned(value as u32);
-            } else {
-                at.cast::<u64>().write_unaligned(value);
+        // Fence values are also read atomically by GetCompletedValue.
+        // Write those through their AtomicU64; other title memory remains a
+        // plain mapped write as before.
+        if !crate::fence::write(at as usize, value, bytes) {
+            // SAFETY: the title names writable GPU memory (unified with ours).
+            unsafe {
+                if bytes == 4 {
+                    at.cast::<u32>().write_unaligned(value as u32);
+                } else {
+                    at.cast::<u64>().write_unaligned(value);
+                }
             }
         }
-        // A fence's value: the events waiting for it are set.
-        crate::fence::written(at as usize, bytes);
     }
 }
 
