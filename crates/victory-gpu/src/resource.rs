@@ -1775,7 +1775,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // frame ([`targets_room_kept`]) counts as used.
         Some([budget, used, ..]) => {
             let pool_room = crate::pool::texture_room();
-            let kept = targets_room_kept();
+            let kept = targets_room_kept(Some(budget));
             let under_most = used < budget / 100 * room_cap_percent();
             let under_line = used.saturating_sub(pool_room) + kept < budget / 100 * room_percent();
             room_said(budget, used, filled, pool_room, kept, under_most, under_line);
@@ -1831,24 +1831,21 @@ fn room_said(
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: 3,072 MB less what such copies hold now.
+/// not made yet: one quarter of the reported local-memory budget, capped at
+/// 3,072 MB, less what such copies hold now. On an 8 GB card this keeps at
+/// most 2,048 MB; on a 12 GB card, 3,072 MB.
 ///
-/// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
-/// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
-/// on, none of them idle (run 198's census). They are made with no room
-/// test, in the same frame as the card copies of title buffers (762 MB),
-/// after the texture queue has filled the card to its line with textures
-/// written while the world loaded (7.3 GB of them at the first world frame
-/// of run 193, of which 2.3 GB were let go again within 13 seconds). The
-/// card then stood at 99 to 100.5 % of its budget, buffer copies were
-/// turned down for good (31 of 95 made: the frame 355 ms where 95 give
-/// 238), and the queue was refused from the first world frame on. With
-/// their room kept, the queue stops that much earlier while the world
-/// loads and gets it back as the targets are made.
+/// The reserve follows the budget rather than assuming the 12 GB card used
+/// for the original measurements. The settling threshold below is clamped
+/// to this reserve so it cannot prevent the room from ever being released.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(budget: Option<u64>) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    let most: u64 = 3221225472;
+    let most = budget
+        .filter(|&budget| budget > 0)
+        .map(|budget| budget / 4)
+        .unwrap_or(3 << 30)
+        .min(3 << 30);
     let settle = 20000;
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1]
@@ -1862,7 +1859,7 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let was = *state;
-    *state = targets_room_step(was, targets, crate::host::now_ms(), targets_settled_floor(), settle);
+    *state = targets_room_step(was, targets, crate::host::now_ms(), targets_settled_floor(most), settle);
     if state.let_go && !was.let_go {
         tracing::info!(targets_mb = targets >> 20, "room kept for render targets let go: they stopped growing");
     } else if was.let_go && !state.let_go {
@@ -1912,26 +1909,19 @@ fn targets_room_step(s: TargetsRoom, targets: u64, now: u64, floor: u64, settle:
     s
 }
 
-/// The render targets' bytes from which, once they stopped growing, the
-/// room kept for them goes back to textures ([`targets_room_kept`]):
-/// `VICTORY_TARGETS_SETTLED_MB` (0 to 3072), else 1,024 MB. Before the
-/// world they hold ~650 MB; in the world 1.4-1.5 GB in the open-world save
-/// at 1706x960 on an RTX 4070, 2.0-2.4 GB in other runs. The floor was half
-/// the 3,072 MB kept (1,536 MB), which those 1.5 GB never reached: 1.57 GB
-/// stayed kept the whole run and closed the texture room at 85 % of the
-/// budget (Darner fcca3f0 lets their park's room go the same way once what
-/// it waits for has come).
+/// The render targets' bytes from which, once they stop growing, the
+/// room kept for them goes back to textures (`targets_room_kept`):
+/// `VICTORY_TARGETS_SETTLED_MB`, default 1,024 MB and clamped to the
+/// budget-scaled reserve.
 #[cfg(windows)]
-fn targets_settled_floor() -> u64 {
-    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TARGETS_SETTLED_MB")
+fn targets_settled_floor(most: u64) -> u64 {
+    static FLOOR: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let requested = *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_TARGETS_SETTLED_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&mb| mb <= 3072)
-            .unwrap_or(1024);
-        mb << 20
-    })
+    });
+    requested.unwrap_or(1024).min(most >> 20) << 20
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2557,7 +2547,7 @@ pub(crate) fn let_go_idle() {
                 .filter(|b| !b.draining)
                 .map(|b| crate::pool::BLOCK.saturating_sub(b.staying()))
                 .sum();
-            crate::host::vram_plan(budget, used, targets_room_kept(), coming_back, free, open)
+            crate::host::vram_plan(budget, used, targets_room_kept(Some(budget)), coming_back, free, open)
         }
         None => {
             let (idle_ms, room) = crate::host::vram_keep(0, 0);
@@ -2732,7 +2722,7 @@ pub(crate) fn let_go_idle() {
             used,
             budget,
             free_heap = crate::pool::texture_room(),
-            targets = targets_room_kept(),
+            targets = targets_room_kept(memory.map(|[budget, ..]| budget)),
             "texture sweep end"
         );
     }
