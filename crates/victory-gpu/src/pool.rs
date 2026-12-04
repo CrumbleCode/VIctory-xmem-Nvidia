@@ -958,12 +958,12 @@ pub(crate) fn allocation_info(
 /// without room for allocations made every frame. Scaling the default keeps
 /// the same share on 8 GB cards instead of reserving the full 1,536 MB.
 fn default_texture_pool_mb(nvidia: bool, local_budget_mb: Option<u64>) -> u64 {
-    if nvidia {
+    let mb = if nvidia {
         local_budget_mb.unwrap_or(12 * 1024) / 8
     } else {
         0
-    }
-    .min(1536)
+    };
+    mb.min(1536)
 }
 
 fn texture_blocks_most() -> u64 {
