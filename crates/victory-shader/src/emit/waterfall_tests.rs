@@ -109,6 +109,7 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
         ..Default::default()
     }];
     let mut out = Vec::new();
+    let mut hardware_available = false;
     // One GPU test at a time, with the VALU tests: in parallel on the
     // hardware adapter and WARP the test process sometimes died of an
     // access violation (7 of 24 runs of these four tests).
@@ -123,8 +124,15 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
                 continue;
             }
         };
+        if !warp {
+            hardware_available = true;
+        }
         let (root, pso) = match host.compute_pipeline(shader) {
             Ok(p) => p,
+            Err(e) if warp && !hardware_available => {
+                eprintln!("WARP does not support this pipeline on a software-only runner: {e}; skipped");
+                continue;
+            }
             Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
         };
         // Both tables start at heap index 0.
