@@ -331,6 +331,11 @@ mod tests {
         crate::queue::Written::Value(9).write(at, 4);
         assert_eq!(completed(f), 9);
         assert!(set(events[1]), "the event for 9 is set");
+        // And the high half, without disturbing the low half.
+        assert_eq!(wait(f, (1u64 << 32) | 9, events[0]), S_OK);
+        crate::queue::Written::Value(1).write(at.wrapping_add(4), 4);
+        assert_eq!(completed(f), (1u64 << 32) | 9);
+        assert!(set(events[0]), "the event for the high-half write is set");
 
         for e in events {
             // SAFETY: ours.
