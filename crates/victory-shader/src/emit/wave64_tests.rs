@@ -2278,3 +2278,59 @@ fn two_lanes_a_thread_take_a_waterfall_loop_as_the_console_does() {
         same_as_console(&got, &want);
     }
 }
+
+/// LDS atomics that return a value, as two console lanes a thread: every lane l >= s0 of the
+/// two console waves adds 1 to one LDS counter (`ds_add_rtn_u32`) and keeps what it held. Each
+/// lane must get a value of its own, together 0..n, and every thread must read n back after
+/// the barrier; the lanes left out keep the value they had. (The one form 2b6eaa8's checks did
+/// not cover: a lane's result must come back to that lane, also from the second copy.)
+#[test]
+fn two_lanes_a_thread_keep_each_lanes_lds_atomic_result() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const DS_ADD_RTN_U32: u8 = 0x20;
+    let mut w = vec![
+        vop2(0x1B, 3, k(63), 0),   // v_and_b32 v3, 63, v0 (the console lane)
+        vop1(0x01, 9, k(0)),       // v_mov_b32 v9, 0 (the counter's LDS address)
+        vop1(0x01, 4, k(1)),       // v_mov_b32 v4, 1
+        vop1(0x01, 8, 193),        // v_mov_b32 v8, -1 (what a lane left out keeps)
+    ];
+    w.extend(ds(DS_WRITE_B32, 0, 9, 9)); // ds_write_b32 v9, v9 (the counter is 0)
+    w.extend([
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        vopc(0xC3, 0, 3),     // v_cmp_le_u32 vcc, s0, v3
+        sop1(0x24, 12, VCC),  // s_and_saveexec_b64 s[12:13], vcc
+    ]);
+    w.extend(ds(DS_ADD_RTN_U32, 8, 9, 4)); // ds_add_rtn_u32 v8, v9, v4
+    w.extend([
+        0xBF8C_C07F,          // s_waitcnt lgkmcnt(0)
+        sop1(0x04, EXEC, 12), // s_mov_b64 exec, s[12:13]
+        0xBF8A_0000,          // s_barrier
+    ]);
+    w.extend(ds(DS_READ_B32, 10, 9, 0)); // ds_read_b32 v10, v9
+    w.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+    w.extend(stores([8, 10, 3, 8]));
+    let mut native = native_of(&w, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    let shader = two_lanes(&native);
+    for from in [0u32, 1, 31, 32, 33, 63, 64] {
+        let Some(got) = run_lanes(&shader, [from, 0, 0, 0], 512) else { return };
+        let on = 2 * (64 - from);
+        let mut seen: Vec<u32> = Vec::new();
+        for t in 0..128usize {
+            let (old, all, lane) = (got[4 * t], got[4 * t + 1], got[4 * t + 2]);
+            assert_eq!(lane, t as u32 & 63, "thread {t}: lane");
+            assert_eq!(all, on, "lanes from {from} on, thread {t}: the counter after the barrier");
+            if lane >= from {
+                seen.push(old);
+            } else {
+                assert_eq!(old, u32::MAX, "lanes from {from} on, thread {t}: left out");
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..on).collect::<Vec<_>>(), "lanes from {from} on: each lane its own value");
+        eprintln!("lanes from {from} on: {on} values, each once");
+    }
+}
