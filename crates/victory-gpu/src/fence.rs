@@ -155,30 +155,48 @@ pub(crate) fn set(this: This, value: u64) {
     });
 }
 
-/// A list's bottom-of-pipe write of `bytes` at `at` has landed
-/// (`crate::queue::Written::write`). If it went into a fence's value (the
-/// console hands out its address), the events waiting for what the fence
-/// holds now are set, as a signal sets them.
-pub(crate) fn written(at: usize, bytes: usize) {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
-        return;
+/// Writes a bottom-of-pipe value atomically if `at` overlaps a live fence's
+/// value. The title also reads this address through `GetCompletedValue`, so
+/// even a four-byte write must not race a non-atomic pointer store. Returns
+/// whether the address belonged to a fence.
+pub(crate) fn write(at: usize, value: u64, bytes: usize) -> bool {
+    let Some(end) = at.checked_add(bytes) else {
+        return false;
     };
-    if start + size_of::<u64>() <= at {
-        return;
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&start, &pointer)) = live.range(..end).next_back() else {
+        return false;
+    };
+    let Some(value_end) = start.checked_add(size_of::<u64>()) else {
+        return false;
+    };
+    if at < start || end > value_end {
+        return false;
+    }
+    let offset = at - start;
+    if !matches!((offset, bytes), (0, 4) | (4, 4) | (0, 8)) {
+        return false;
     }
     // SAFETY: a live fence: one being dropped is taken off the list first,
     // under the lock held here.
-    let fence = unsafe { &*(fence as *const Fence) };
+    let fence = unsafe { &*(pointer as *const Fence) };
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    let value = fence.value.load(Ordering::Acquire);
+    let old = fence.value.load(Ordering::Acquire);
+    let next = match (offset, bytes) {
+        (0, 8) => value,
+        (0, 4) => (old & !u64::from(u32::MAX)) | u64::from(value as u32),
+        (4, 4) => (old & u64::from(u32::MAX)) | (u64::from(value as u32) << 32),
+        _ => unreachable!(),
+    };
+    fence.value.store(next, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
+        let reached = wanted <= next;
         if reached {
             set_event(event);
         }
         !reached
     });
+    true
 }
 
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
