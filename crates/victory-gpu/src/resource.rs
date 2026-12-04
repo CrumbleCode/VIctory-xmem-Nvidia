@@ -1843,7 +1843,7 @@ fn targets_room_limit(budget: Option<u64>) -> u64 {
     budget
         .filter(|&budget| budget > 0)
         .map(|budget| budget / 4)
-        .unwrap_or(3 << 30)
+        .unwrap_or(2 << 30)
         .min(3 << 30)
 }
 
@@ -4005,7 +4005,7 @@ mod tests {
         assert_eq!(targets_room_limit(Some(8 << 30)), 2 << 30);
         assert_eq!(targets_room_limit(Some(12 << 30)), 3 << 30);
         assert_eq!(targets_room_limit(Some(16 << 30)), 3 << 30);
-        assert_eq!(targets_room_limit(None), 3 << 30);
+        assert_eq!(targets_room_limit(None), 2 << 30);
     }
 
     /// The room kept for render targets is let go once they settle above
