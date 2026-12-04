@@ -354,12 +354,17 @@ impl Written {
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
-        // SAFETY: the title names writable GPU memory (unified with ours).
-        unsafe {
-            if bytes == 4 {
-                at.cast::<u32>().write_unaligned(value as u32);
-            } else {
-                at.cast::<u64>().write_unaligned(value);
+        // Fence values are also read atomically by GetCompletedValue.
+        // Write those through their AtomicU64; other title memory remains a
+        // plain mapped write as before.
+        if !crate::fence::write(at as usize, value, bytes) {
+            // SAFETY: the title names writable GPU memory (unified with ours).
+            unsafe {
+                if bytes == 4 {
+                    at.cast::<u32>().write_unaligned(value as u32);
+                } else {
+                    at.cast::<u64>().write_unaligned(value);
+                }
             }
         }
     }
@@ -496,6 +501,8 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (this, planes, plane_parameters);
     called.end();
+    #[cfg(windows)]
+    crate::ab::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK
@@ -671,10 +678,27 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
     }
 }
 
+/// The queue suspended and resumed (newer titles' 0xb8 and 0xc0), as a
+/// title does when the system suspends it (it lost focus, or is
+/// constrained): nothing to stop on the host, where the queue's work is
+/// ours. Said once each. Unanswered, a tester's run logged "method not
+/// implemented ... slot=0xb8" right before it ended. From
+/// victory-linux-nvidia's linux branch (1d3ef82f5).
+extern "system" fn suspend_x(_: This, _: usize) -> HRESULT {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("the title suspended a queue (nothing to stop on the host)"));
+    S_OK
+}
+extern "system" fn resume_x(_: This, _: usize) -> HRESULT {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("the title resumed a queue"));
+    S_OK
+}
+
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -685,6 +709,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8 (newer: 0xb8)
+    (22, resume_x as *const ()),             // 0xb0 (newer: 0xc0)
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0

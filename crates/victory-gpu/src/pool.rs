@@ -65,7 +65,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>) -> usize {
-    let kept = crate::resource::targets_room_kept();
+    let kept = crate::resource::targets_room_kept(memory.map(|[budget, ..]| budget));
     match memory {
         Some([budget, used, ..]) if u128::from(used + kept) * 100 < u128::from(budget) * 80 => {
             SPARE_WITH_ROOM
@@ -138,14 +138,30 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]), None)
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    /// The tightest place for `len` bytes at a multiple of `align`: the free
+    /// range with the least left over, the lowest such on a tie; an exact
+    /// fit ends the look. The lowest place that fit cut small pieces from a
+    /// block's big ranges while its small holes stayed, so big textures
+    /// found no range and a block's holes seldom joined into a whole block
+    /// to give back (foxhound b90bb90: 1.1 to 1.9 GB free in blocks while
+    /// new textures went without).
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let find = |(&start, &size): (&u64, &u64)| {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        };
-        let found = self.0.iter().find_map(find);
-        let (start, size, at) = found?;
+            if at + len > start + size {
+                continue;
+            }
+            let left = start + size - at - len;
+            // Ascending starts: a strict less keeps the lowest on a tie.
+            if best.is_none_or(|(least, ..)| left < least) {
+                best = Some((left, start, size, at));
+            }
+            if left == 0 {
+                break;
+            }
+        }
+        let (_, start, size, at) = best?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -216,6 +232,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    /// Bytes of those pieces: free in their blocks only once rested.
+    resting_bytes: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -229,6 +247,7 @@ impl<B: Clone> Pool<B> {
         Pool {
             blocks: Vec::new(),
             resting: VecDeque::new(),
+            resting_bytes: 0,
             spare: 0,
             most,
             retry_growth_at: 0,
@@ -399,6 +418,7 @@ impl<B: Clone> Pool<B> {
         if let Some(block) = self.blocks[piece.block].as_mut() {
             block.out = block.out.saturating_sub(piece.len);
         }
+        self.resting_bytes += piece.len;
         self.resting.push_back((now + REST, piece));
     }
 
@@ -417,6 +437,7 @@ impl<B: Clone> Pool<B> {
             && ready <= now
         {
             self.resting.pop_front();
+            self.resting_bytes = self.resting_bytes.saturating_sub(piece.len);
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(BLOCK);
@@ -465,10 +486,25 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Bytes of the texture blocks no texture holds and no piece lies resting
+/// in: the card's memory in use by us that new textures take first. A
+/// resting piece is free only once it has rested ([`REST`]); counted as room,
+/// it let `resource::room` say yes for textures its hole could not take yet.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    let pool = lock(&TEXTURES);
+    (pool.blocks() as u64 * BLOCK)
+        .saturating_sub(HELD.load(Ordering::Relaxed))
+        .saturating_sub(pool.resting_bytes)
+}
+
+/// Textures the card had no room for, put in free space of blocks already
+/// made (`texture_with_growth` without growth, `resource::in_existing_heap`),
+/// and those that found none, since the start.
+static IN_HOLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`IN_HOLES`] for the memory line: placed, and found no place.
+pub(crate) fn in_holes() -> [u64; 2] {
+    IN_HOLES.each_ref().map(|n| n.load(Ordering::Relaxed))
 }
 
 static GOING: AtomicU64 = AtomicU64::new(0);
@@ -915,21 +951,36 @@ pub(crate) fn allocation_info(
 }
 
 /// The most blocks of textures there are (`VICTORY_TEXTURE_POOL_MB`, 0: no
-/// limit; on NVIDIA 1,536 MB by default, elsewhere none).
+/// limit; on NVIDIA by default one eighth of the reported local-memory budget,
+/// capped at the 1,536 MB measured on a 12 GB card; elsewhere none).
 ///
-/// On a 12 GB NVIDIA card the pool grew to 58-60 blocks while the world
-/// loaded, and some 1.8 GB of them stayed holes between textures still in use:
-/// no block was ever given back. The card stayed full, and NVIDIA's driver
-/// moved memory the card writes every frame out to RAM when it needed more
-/// (2-7 GB/s over PCIe, 16 frames a second down to 5-7, RTX 4070, driver 615).
+/// The cap avoids the holes between live textures that once left the card
+/// without room for allocations made every frame. Scaling the default keeps
+/// the same share on 8 GB cards instead of reserving the full 1,536 MB.
+fn default_texture_pool_mb(nvidia: bool, local_budget_mb: Option<u64>) -> u64 {
+    let mb = if nvidia {
+        local_budget_mb.unwrap_or(8 * 1024) / 8
+    } else {
+        0
+    };
+    mb.min(1536)
+}
+
 fn texture_blocks_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let nvidia = crate::host::host().is_some_and(|h| h.nvidia());
+        let host = crate::host::host();
+        let nvidia = host.is_some_and(|h| h.nvidia());
+        let default_mb = default_texture_pool_mb(
+            nvidia,
+            host.and_then(|h| h.video_memory())
+                .map(|memory| memory[0] >> 20)
+                .filter(|&mb| mb > 0),
+        );
         let mb = std::env::var("VICTORY_TEXTURE_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(if nvidia { 1536 } else { 0 });
+            .unwrap_or(default_mb);
         if mb == 0 {
             return u64::MAX;
         }
@@ -999,6 +1050,9 @@ pub(crate) unsafe fn texture_with_growth(
     for old in dropped {
         let_go(old);
     }
+    if !grow {
+        IN_HOLES[usize::from(taken.is_none())].fetch_add(1, Ordering::Relaxed);
+    }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = taken?;
     let mut made: Option<ID3D12Resource> = None;
@@ -1045,6 +1099,15 @@ pub(crate) unsafe fn texture_with_growth(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_texture_pool_scales_with_local_vram() {
+        assert_eq!(super::default_texture_pool_mb(true, Some(8 * 1024)), 1024);
+        assert_eq!(super::default_texture_pool_mb(true, Some(12 * 1024)), 1536);
+        assert_eq!(super::default_texture_pool_mb(true, Some(16 * 1024)), 1536);
+        assert_eq!(super::default_texture_pool_mb(true, None), 1024);
+        assert_eq!(super::default_texture_pool_mb(false, Some(8 * 1024)), 0);
+    }
+
     use super::*;
 
     #[test]
@@ -1074,6 +1137,45 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    /// A small piece takes the tightest hole, not the lowest range that fits:
+    /// the big ranges stay whole for big pieces (foxhound b90bb90's test).
+    #[test]
+    fn a_small_piece_takes_the_tightest_hole() {
+        let mut r = Ranges::new(4096);
+        assert_eq!(r.take(2048, 1), Some(0));
+        assert_eq!(r.take(256, 1), Some(2048));
+        assert_eq!(r.take(1536, 1), Some(2304));
+        r.give(0, 2048);
+        // Free: the big [0, 2048) and the exact hole [3840, 4096).
+        assert_eq!(r.take(256, 1), Some(3840));
+        assert_eq!(r.take(2048, 1), Some(0));
+        // A tie goes to the lowest.
+        let mut t = Ranges::new(1024);
+        for _ in 0..3 {
+            t.take(256, 1);
+        }
+        t.give(0, 256);
+        t.give(512, 256);
+        assert_eq!(t.take(128, 1), Some(0));
+        // Free now: the hole [128, 256) and [512, 1024). Aligned to 256 the
+        // hole has no place for 128 bytes; the big range does.
+        assert_eq!(t.take(128, 256), Some(512));
+    }
+
+    /// Pieces resting are not room until they have rested.
+    #[test]
+    fn resting_pieces_are_counted_until_they_have_rested() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let (p, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
+        assert_eq!(pool.resting_bytes, 0);
+        pool.give(p, 0);
+        assert_eq!(pool.resting_bytes, BLOCK / 4);
+        pool.reclaim(REST - 1, SPARE, false);
+        assert_eq!(pool.resting_bytes, BLOCK / 4);
+        pool.reclaim(REST, SPARE, false);
+        assert_eq!(pool.resting_bytes, 0);
     }
 
     #[test]

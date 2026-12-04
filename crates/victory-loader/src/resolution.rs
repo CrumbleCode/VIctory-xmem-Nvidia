@@ -325,6 +325,74 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
+
+/// +0x23cf620, the handler +0x23cf6f7 installs around the wait that follows
+/// it: it decodes and logs the title's error tag ("Unsignaled
+/// CrossQueueBarrier"), then faults on purpose with a store to address 0 at
+/// +0x23cf683. On this layer the wait can pass the title's limit when a frame
+/// is slow, and the title ended. With the store gone the handler logs and
+/// returns, and the wait goes on (`VICTORY_TITLE_WATCHDOG=1` keeps the store).
+/// From victory-linux-nvidia's linux branch (cb5262005).
+pub(crate) const WATCHDOG: Site = Site {
+    at: 0x23cf683,
+    what: "the title's hang handler's store to address 0",
+    bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d], // mov dword [0], 4D8BD421h
+};
+
+/// What goes at [`WATCHDOG`]: eleven bytes of no-op (a 9-byte and a 2-byte `nop`).
+pub(crate) const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
+
+/// The title's frame watchdog, the thread at +0x2215a60: it sleeps a second
+/// at a time and counts down from 30 while no frame comes; at 0 it stores to
+/// address 0 (+0x2215c35), which ended the game after 30 s without a frame:
+/// under a profiler, an API dump, a frame capture, or a long stall. The count
+/// is set again in seven places of its two loops, and after every frame from
+/// `ebx` (+0x2215c64) or `eax` (+0x2215d78), so writing the count in some of
+/// them (as this did before, and the linux branch's 1d3ef82f5) held only until
+/// the first frame. What is taken out is the jump each loop takes when its
+/// count reaches 0: the count goes on below it and a stall that ends lets the
+/// game go on; a lost card is still reported by the host. The thread's other
+/// check goes too ([`FRAME_WATCHDOG_HEARTBEATS`]).
+/// `VICTORY_TITLE_WATCHDOG=1` keeps the title's 30 s.
+pub(crate) const FRAME_WATCHDOG: Site = Site {
+    at: 0x2215c6e,
+    what: "the title's frame watchdog's end of its 30 s",
+    bytes: &[0xff, 0xcd, 0x74, 0x04, 0x89, 0xeb], // dec ebp; je +4; mov ebx, ebp
+};
+
+/// [`FRAME_WATCHDOG`] in the thread's other loop.
+pub(crate) const FRAME_WATCHDOG_AGAIN: Site = Site {
+    at: 0x2215d82,
+    what: "the title's frame watchdog's end of its 30 s, in its other loop",
+    bytes: &[0xff, 0xcd, 0x74, 0x04, 0x89, 0xe8], // dec ebp; je +4; mov eax, ebp
+};
+
+/// The same thread's second check: a slot of its table of 64 registered
+/// heartbeats older than 300 s (the float at +0x6159e20) also jumps to the
+/// store to address 0 (+0x2215c0c, then +0x2215c35). Found by Sqaarf
+/// (victory-linux-nvidia pull request #12), who found the countdowns' jumps
+/// above first, too.
+pub(crate) const FRAME_WATCHDOG_HEARTBEATS: Site = Site {
+    at: 0x2215bd8,
+    what: "the title's frame watchdog's 300 s heartbeat check",
+    bytes: &[0xc5, 0x78, 0x2e, 0xc7, 0x73, 0x2e], // vucomiss xmm8, xmm7; jae +0x2215c0c
+};
+
+/// What goes at [`FRAME_WATCHDOG_HEARTBEATS`]: the same without the jump.
+pub(crate) const FRAME_WATCHDOG_HEARTBEATS_CODE: [u8; 6] = [0xc5, 0x78, 0x2e, 0xc7, 0x66, 0x90];
+
+/// What goes at [`FRAME_WATCHDOG`]: the same without the jump (a 2-byte `nop`).
+pub(crate) const FRAME_WATCHDOG_CODE: [u8; 6] = [0xff, 0xcd, 0x66, 0x90, 0x89, 0xeb];
+
+/// What goes at [`FRAME_WATCHDOG_AGAIN`], likewise.
+pub(crate) const FRAME_WATCHDOG_AGAIN_CODE: [u8; 6] = [0xff, 0xcd, 0x66, 0x90, 0x89, 0xe8];
+
+/// Whether the title's watchdogs keep their stores to address 0
+/// (`VICTORY_TITLE_WATCHDOG=1`; by default they are taken out).
+pub(crate) fn title_watchdog_kept() -> bool {
+    std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1")
+}
+
 /// code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
@@ -343,6 +411,12 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    }
+    if !title_watchdog_kept() {
+        asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
+        asked.push((&FRAME_WATCHDOG, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
+        asked.push((&FRAME_WATCHDOG_AGAIN, FRAME_WATCHDOG_AGAIN_CODE.to_vec(), "waits on".to_owned()));
+        asked.push((&FRAME_WATCHDOG_HEARTBEATS, FRAME_WATCHDOG_HEARTBEATS_CODE.to_vec(), "waits on".to_owned()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
@@ -369,6 +443,25 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each watchdog site loses its conditional jump and nothing else, and
+    /// the jump went to where the store to address 0 is reached (after
+    /// Sqaarf's test in victory-linux-nvidia #12).
+    #[test]
+    fn the_watchdog_jumps_are_taken_out() {
+        for (site, code, jump, to) in [
+            (&FRAME_WATCHDOG, &FRAME_WATCHDOG_CODE, 2, 0x2215c76),
+            (&FRAME_WATCHDOG_AGAIN, &FRAME_WATCHDOG_AGAIN_CODE, 2, 0x2215d8a),
+            (&FRAME_WATCHDOG_HEARTBEATS, &FRAME_WATCHDOG_HEARTBEATS_CODE, 4, 0x2215c0c),
+        ] {
+            assert!(matches!(site.bytes[jump], 0x74 | 0x73), "{}: a je or jae", site.what);
+            assert_eq!(site.at + jump + 2 + site.bytes[jump + 1] as usize, to, "{}", site.what);
+            assert_eq!(code.len(), site.bytes.len());
+            assert_eq!(code[jump..jump + 2], [0x66, 0x90]);
+            assert_eq!(code[..jump], site.bytes[..jump]);
+            assert_eq!(code[jump + 2..], site.bytes[jump + 2..]);
+        }
+    }
 
     #[test]
     fn switches_parse() {

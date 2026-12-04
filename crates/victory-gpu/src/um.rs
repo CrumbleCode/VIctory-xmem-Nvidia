@@ -237,20 +237,25 @@ const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
 /// The card's memory left to the host's own resources (render targets,
-/// textures): `VICTORY_UM_CARD_KEEP_MB`, or 12 GiB (sized for 16 GB AMD
-/// cards); on NVIDIA, whose cards that run this have 12 GB, half of it.
+/// textures): `VICTORY_UM_CARD_KEEP_MB`, or 12 GiB on AMD (sized for 16 GB
+/// cards); on NVIDIA, half the reported reachable local memory. The NVIDIA
+/// default therefore scales with the card rather than assuming 12 GB.
+fn card_kept_for_host_with(vendor: u32, reached: u64, override_mb: Option<u64>) -> u64 {
+    override_mb.map_or(
+        if vendor == NVIDIA {
+            reached / 2
+        } else {
+            CARD_KEPT_FOR_HOST
+        },
+        |mb| mb << 20,
+    )
+}
+
 fn card_kept_for_host(vendor: u32, reached: u64) -> u64 {
-    std::env::var("VICTORY_UM_CARD_KEEP_MB")
+    let override_mb = std::env::var("VICTORY_UM_CARD_KEEP_MB")
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(
-            if vendor == NVIDIA {
-                reached / 2
-            } else {
-                CARD_KEPT_FOR_HOST
-            },
-            |mb| mb << 20,
-        )
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    card_kept_for_host_with(vendor, reached, override_mb)
 }
 
 const AMD: u32 = 0x1002;
@@ -1506,4 +1511,18 @@ pub(crate) fn line() -> Option<String> {
         skipped >> 20,
         read >> 20
     ))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_card_keep_default_scales_with_reachable_vram() {
+        assert_eq!(card_kept_for_host_with(NVIDIA, 8 << 30, None), 4 << 30);
+        assert_eq!(card_kept_for_host_with(NVIDIA, 12 << 30, None), 6 << 30);
+        assert_eq!(card_kept_for_host_with(NVIDIA, 8 << 30, Some(3072)), 3 << 30);
+        assert_eq!(card_kept_for_host_with(AMD, 16 << 30, None), 12 << 30);
+    }
 }

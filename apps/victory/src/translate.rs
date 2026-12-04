@@ -432,6 +432,31 @@ pub fn run(
     Ok(())
 }
 
+/// `VICTORY_DUMP_HASHES=<dir>;<hash>,<hash>...`: the containers of those hashes (the 16
+/// digits a run's log names a shader by) written to `<dir>/<hash>.cdxil` as the title has
+/// them, before the cache is asked, so a run that finds everything cached writes them too.
+/// For offline tests of the translator; nothing is written unless set.
+fn dump_asked(hex: &str, bytes: &[u8]) {
+    static ASKED: std::sync::OnceLock<Option<(PathBuf, Vec<String>)>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        let spec = std::env::var("VICTORY_DUMP_HASHES").ok()?;
+        let (dir, hashes) = spec.split_once(';')?;
+        Some((
+            PathBuf::from(dir),
+            hashes.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect(),
+        ))
+    });
+    if let Some((dir, hashes)) = asked
+        && hashes.iter().any(|h| h == hex)
+    {
+        let _ = std::fs::create_dir_all(dir);
+        match std::fs::write(dir.join(format!("{hex}.cdxil")), bytes) {
+            Ok(()) => println!("dumped {hex} ({} bytes)", bytes.len()),
+            Err(e) => println!("{hex} not dumped: {e}"),
+        }
+    }
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
@@ -458,6 +483,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
+                            dump_asked(&hash.to_hex()[..16], &bytes);
                             match victory_hle::modules::d3d12x::precompile(&bytes) {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;

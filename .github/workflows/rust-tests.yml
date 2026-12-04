@@ -1,4 +1,6 @@
-name: Rust victory-hle tests
+name: Rust victory-hle and victory-shader tests
+
+# Keep the shader translator and the PR #9 GPU safety/VRAM regressions exercised on Windows.
 
 on:
   push:
@@ -24,7 +26,7 @@ concurrency:
 
 jobs:
   victory-hle:
-    name: cargo test -p victory-hle
+    name: cargo test -p victory-hle -p victory-shader
     runs-on: windows-latest
     steps:
       - name: Check out repository
@@ -38,5 +40,23 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Run victory-hle tests
-        run: cargo test --locked -p victory-hle
+      - name: Run victory-hle and victory-shader tests
+        run: cargo test --locked -p victory-hle -p victory-shader
+
+      - name: Test texture upload bookkeeping
+        run: cargo test --locked -p victory-gpu an_unsubmitted_whole_copy_does_not_hide_the_title_upload
+
+      - name: Test fence write synchronization
+        run: cargo test --locked -p victory-gpu a_write_at_the_fence_address_sets_waiting_events
+
+      - name: Test VRAM-scaled texture pool default
+        run: cargo test --locked -p victory-gpu default_texture_pool_scales_with_local_vram
+
+      - name: Test VRAM-scaled render-target reserve
+        run: cargo test --locked -p victory-gpu render_target_reserve_scales_with_local_vram
+
+      - name: Test zero-budget texture floor fallback
+        run: cargo test --locked -p victory-gpu texture_floor_scales_with_vram_budget
+
+      - name: Test unified-memory budget on NVIDIA
+        run: cargo test --locked -p victory-gpu nvidia_card_keep_default_scales_with_reachable_vram
