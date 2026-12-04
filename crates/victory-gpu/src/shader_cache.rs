@@ -107,6 +107,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_PAIRS",
             "VICTORY_PAIR_MEET",
             "VICTORY_EARLY_DEPTH",
+            "VICTORY_QUAD_GUARD",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
