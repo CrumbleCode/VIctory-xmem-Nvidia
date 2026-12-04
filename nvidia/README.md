@@ -265,9 +265,11 @@ PCIe instead of ~0.5, drew 75 W instead of 115, and the frame rate fell within
 seconds from 16-18 to 5-7, for good. That came 11 to 50 minutes into the
 world, with the ray tracing builder or without.
 
-So on NVIDIA the texture pool has at most 1,536 MB (`VICTORY_TEXTURE_POOL_MB`);
-past it a texture is an allocation of its own, which comes back when it is let
-go. The card then held 9,514 MB with 300-350 MB of the budget free (700 MB of
+So on NVIDIA the texture pool has at most 1,536 MB
+(`VICTORY_TEXTURE_POOL_MB`). Its default is now one eighth of the reported
+local-memory budget, capped at 1,536 MB: about 1,024 MB on an 8 GB card and
+1,536 MB on a 12 GB card. Past the limit a texture is an allocation of its own,
+which comes back when it is let go. The card then held 9,514 MB with 300-350 MB of the budget free (700 MB of
 the card), and the world ran at 17-19 frames a second for the hour it was
 measured. The texture panel showed 2.2 GB of textures where it showed 4.3, and
 nothing missing to be seen.
@@ -432,7 +434,7 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_PAIR_MEET=0` | Programs whose two host waves can only meet inside branches keep waves of 64, which NVIDIA refuses (default: they meet in pairs) |
 | `VICTORY_PIPELINE_WORKERS=10` | Threads making pipelines (default: two thirds of the processors) |
 | `VICTORY_BVH_BUILDER=0` | Ray tracing structures not built (`run.sh` builds them) |
-| `VICTORY_TEXTURE_POOL_MB=1536` | The most the texture pool holds (default 1536 on NVIDIA, no limit elsewhere; `0`: no limit) |
+| `VICTORY_TEXTURE_POOL_MB=1536` | The most the texture pool holds (default on NVIDIA: one eighth of reported local VRAM, capped at 1,536 MB; no limit elsewhere; `0`: no limit) |
 | `VICTORY_UM_SAMPLER_PLACES=<file>` | The embedded samplers listed there get the same places in NVIDIA's sampler range every run (set by `run.sh` on NVIDIA to `local/sampler-places.txt`; empty: not) |
 | `VICTORY_NV_GOLDEN=1` | Put `local/nvidia-shaders-golden` back over NVIDIA's play cache before each release play run (off by default) |
 | `VICTORY_HELD_NEUTRAL=0` | A texture slot held back for want of room on the card shows what it showed (default: the neutral texture, so decals are not drawn black meanwhile) |
@@ -440,7 +442,7 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_NN_TRACE=<n>` | With `VICTORY_NO_NEUTRAL=1`: the log tells every change of what up to `n` slots show (neutral, tiny copy, the texture itself) |
 | `VICTORY_INPUT_RECORD=<file>`, `VICTORY_INPUT_REPLAY=<file>` | A playthrough's input written to a file, or played back from one, timed from the world's first frames (a Windows path: `Z:\home\...`). The input repeats exactly, the world does not: two replays of a 158 s keyboard-only walk took the same keys at the same times and still parted after 30-40 s (key edges land on ~70 ms frames, the camera follows on its own, traffic differs). Short straight routes repeat, and the prison's guided walk (~85-125 s in the world); NPC models are picked per run, so compare the player's face and skin greyness, over several shots. While one plays only Escape of the real keys counts, and ends it |
 | `VICTORY_TEXTURE_ROOM_CAP_PERCENT=92`, `VICTORY_TEXTURE_ROOM_PERCENT=86` | The two lines past which no new texture is made: the card's use against its budget (92), and its use less the free space of texture blocks plus the room kept for render targets (86) |
-| `VICTORY_TARGETS_SETTLED_MB=1024` | Once render targets hold this much and stopped growing for 20 s, the room kept for them (3 GB less what they hold) goes back to textures; it is kept again when they grow by 64 MiB over the most they held (default 1024; it was 1536, which the open world's ~1.5 GB never reached) |
+| `VICTORY_TARGETS_SETTLED_MB=1024` | Once render targets hold this much and stop growing for 20 s, the room kept for them goes back to textures; it is kept again when they grow by 64 MiB over the most they held. The reserve is one quarter of reported local VRAM, capped at 3 GB (2 GB on an 8 GB card); this threshold is clamped to the reserve |
 | `VICTORY_POOL_MOVE=1`, `VICTORY_POOL_MOVE_MB=128` | Textures in use are moved out of texture blocks being emptied, up to that many MB a second (off by default; fewer grey slots here, at the cost of re-uploads) |
 | `VICTORY_KEEP_GPU_WRITTEN=0` | Uploads from title memory overwrite what a GPU copy wrote into a texture since (default: kept; the "confetti" on faces and shirts) |
 | `VICTORY_VRAM_BUDGET_MB=9216` | A ceiling on the card's budget everything sized from it works to |
