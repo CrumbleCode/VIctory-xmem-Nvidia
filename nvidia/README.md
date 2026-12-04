@@ -100,8 +100,12 @@ Two of the programs that run now, the decal heaps' defragmenters
 (`CS_DefragHeap_ComputeRelocations`), took 15-21 ms of the card's time a
 frame (`VICTORY_RT_STAMPS=1`, diagnostics build): the window scene of the
 prologue ran at 12.5 frames a second with them and at 16-17 without, where it
-ran before. They are left out on NVIDIA (`VICTORY_LEAVE_OUT`), as the other
-NVIDIA forks leave them out; they never ran here before either. A program
+ran before. They were left out on NVIDIA (`VICTORY_LEAVE_OUT`), as the other
+NVIDIA forks leave them out; they never ran here before either. Since
+2026-12-04 they run as two console lanes a thread (`emit::two_lanes_a_thread`),
+give the console's result on the reference heaps and cost next to nothing
+(open world 14.8 frames a second with them, 14.4 without), so they run by
+default; `VICTORY_LEAVE_OUT=02384a60fda6f2d0,22338086ea4c5364` leaves them out. A program
 dispatched indirectly was not left out before (now it is): with the other
 fork's list (also heat haze and the water's tiled volumetrics), the water's
 `CS_TransmissionVolumetrics_Tiled_LocalLights` still ran, 2.6 ms a frame
@@ -423,7 +427,7 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_DISPATCH_WAIT_MS=8000` | What a frame's dispatches wait for their pipelines in all (default: 100 on NVIDIA, 8000 on AMD) |
 | `VICTORY_DRAW_WAIT_MS=500` | The same for draws (default: 50 on NVIDIA, 500 on AMD) |
 | `VICTORY_WARM_LONGEST_S=300` | `warm`: how long one pipeline may take before it counts as one the compiler hangs on (default 45; `run.sh` gives 180 on NVIDIA, whose compiler takes 41-79 s for the ray-traced sun shadow pipelines: with 45 every warm listed them as bad and they were never made) |
-| `VICTORY_LEAVE_OUT=<hash>,...` | Programs left out of every frame, by their shaders' 16-digit hashes (default on NVIDIA: the two decal-heap defragmenters; empty: none). Adding the three ray-traced reflection programs `381ef16494cc782d,8e5d070d8d4793ea,6d7fe7745ab9c6d8` to the default list kept the driver's own card memory at 1.2 GB instead of 2.2 GB in most open-world runs (one more grey-face fix while #35 is open), but not always: other heavy ray-tracing programs can still take the extra gigabyte |
+| `VICTORY_LEAVE_OUT=<hash>,...` | Programs left out of every frame, by their shaders' 16-digit hashes (default: none; the two decal-heap defragmenters `02384a60fda6f2d0,22338086ea4c5364` were left out on NVIDIA until they ran as two console lanes a thread). Listing the three ray-traced reflection programs `381ef16494cc782d,8e5d070d8d4793ea,6d7fe7745ab9c6d8` kept the driver's own card memory at 1.2 GB instead of 2.2 GB in most open-world runs (one more grey-face fix while #35 is open), but not always: other heavy ray-tracing programs can still take the extra gigabyte |
 | `VICTORY_PAIR_MEET=0` | Programs whose two host waves can only meet inside branches keep waves of 64, which NVIDIA refuses (default: they meet in pairs) |
 | `VICTORY_PIPELINE_WORKERS=10` | Threads making pipelines (default: two thirds of the processors) |
 | `VICTORY_BVH_BUILDER=0` | Ray tracing structures not built (`run.sh` builds them) |
