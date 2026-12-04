@@ -286,6 +286,28 @@ the first minute (pool 1,536 MB, two runs); a pool of 2,560 MB did that too
 (two runs, 17-21 frames a second, 0.5 GB more of the card), but has not been
 run for an hour yet, so 1,536 stays the default.
 
+### Small textures at 4 KiB (`VICTORY_POOL_SMALL=1`, opt-in)
+
+Every texture in the pool lies at a multiple of 64 KiB, so a 128x128 BC1
+texture of 13 KB takes 64 KB. With `VICTORY_POOL_SMALL=1` a texture whose top
+level is 64 KiB at most lies at a multiple of 4 KiB, where that takes less
+(upstream had it until 2773fdf). NVIDIA 615 on an RTX 4070 asks 1 KiB of such
+textures (BC1-BC7, RGBA8, RGBA16F, 16x16 to 256x256, with their levels or
+one), so vkd3d gives 4 KiB without padding. Such textures get blocks of their
+own (from SandBar f590af8b: there a small texture in the same 64 KiB as a wide
+one went wrong; `VICTORY_POOL_SMALL_APART=0` mixes them); one with no room in
+those goes to a 64 KiB multiple. The texture-blocks line counts them.
+
+The same replays, switch off against on (the open-world tape, 170 s, and the
+prison tape, 210 s): about 21,000 small textures took 375-391 MB instead of
+1,370-1,410 MB, so 1.0 GB more room; slots shown neutral fell from 181,000
+to 49,000 (open world) and from 163,000 to 79,000 (prison); the prison no
+longer ran past 92 % of the budget; frame rates the same (median 14 against
+13.8, prison 16.4 against 16.1), the slowest 5 % of 5-second windows a little
+faster; the driver's own memory the same. Nothing seen wrong in trees, walls,
+faces, signs and road markings. Black road reflectors and drain covers show
+with the switch off too. Off by default for now.
+
 ### Tiny copies instead of grey (`VICTORY_NO_NEUTRAL=1`, opt-in)
 
 The neutral texture is grey 0x80, which lit surfaces turn white: grey faces,
@@ -434,6 +456,8 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_TEXTURE_POOL_MB=1536` | The most the texture pool holds (default 1536 on NVIDIA, no limit elsewhere; `0`: no limit) |
 | `VICTORY_UM_SAMPLER_PLACES=<file>` | The embedded samplers listed there get the same places in NVIDIA's sampler range every run (set by `run.sh` on NVIDIA to `local/sampler-places.txt`; empty: not) |
 | `VICTORY_NV_GOLDEN=1` | Put `local/nvidia-shaders-golden` back over NVIDIA's play cache before each release play run (off by default) |
+| `VICTORY_POOL_SMALL=1` | Textures whose top level is 64 KiB at most lie at multiples of 4 KiB in the pool, where that takes less (off by default; about 1 GB less in the replays; see "Small textures at 4 KiB") |
+| `VICTORY_POOL_SMALL_APART=0` | With `VICTORY_POOL_SMALL=1`: small textures share blocks with the others (default: blocks of their own) |
 | `VICTORY_HELD_NEUTRAL=0` | A texture slot held back for want of room on the card shows what it showed (default: the neutral texture, so decals are not drawn black meanwhile) |
 | `VICTORY_NO_NEUTRAL=1` | A slot that shows the neutral texture shows a tiny copy of its own texture instead (its level of at most 16 texels a side, detiled on the CPU, copied to the card), from a frame later until the texture itself is shown (off by default; after Darner's `noneutral.rs`; see "Tiny copies instead of grey") |
 | `VICTORY_NN_TRACE=<n>` | With `VICTORY_NO_NEUTRAL=1`: the log tells every change of what up to `n` slots show (neutral, tiny copy, the texture itself) |
