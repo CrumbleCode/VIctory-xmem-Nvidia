@@ -537,6 +537,13 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// `VICTORY_WAVE_PAIRS=0`); two lanes a thread, both give the console's.
 const TWO_LANES: [&str; 2] = ["02384a60fda6f2d0", "22338086ea4c5364"];
 
+/// Whether every pixel program the console tests depth before keeps that early test (on
+/// unless `VICTORY_EARLY_DEPTH=0`, which leaves it to the cell-window prepass alone). Part of
+/// the translation: the shader cache keys on it.
+fn early_depth_everywhere() -> bool {
+    crate::envs::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0")
+}
+
 /// Whether `container` is taken as two console lanes a thread: one of [`TWO_LANES`], or of the
 /// hashes `VICTORY_WAVE_PAIRS=<hash>,...` names instead (`0`: none). Part of the translation:
 /// the shader cache keys on it.
@@ -1026,9 +1033,14 @@ fn emit_program(
         }
         _ => 0,
     };
-    // The cell-window prepass must test depth before the shader runs.
-    // With the late test, the pane is visible across the character's hair
-    // (VI-BR-PORT 34ceddaa and ed21d00d). Limit the change to that program.
+    // A pixel program the console tests depth before (DB_SHADER_CONTROL's
+    // DEPTH_BEFORE_SHADER) and that exports neither depth, stencil nor
+    // coverage keeps that early test (ForceEarlyDepthStencil): without it the
+    // host tests after any program that writes unordered views or discards,
+    // so their writes land for pixels the test then rejects, and occluded
+    // pixels are shaded. With the late test the cell-window pane is visible
+    // across the character's hair (VI-BR-PORT 34ceddaa and ed21d00d).
+    // `VICTORY_EARLY_DEPTH=0`: only that program.
     const CELL_WINDOW_PREPASS: &str =
         "d16aa6328e7f5025ea1252a86a511e4d8dc2a674a8c77aa0db7d8f4c66b51cb9";
     const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
@@ -1039,7 +1051,8 @@ fn emit_program(
             if db_shader_control & DEPTH_BEFORE_SHADER != 0
                 && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
     ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
-        && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
+        && (early_depth_everywhere()
+            || blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS);
     let l = lds_whole::with(lds_whole::applies_to(c.bytes), || lower::lower_with_exits(
         &lower::Parts {
             native,
