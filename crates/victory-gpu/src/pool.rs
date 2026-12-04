@@ -65,7 +65,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>) -> usize {
-    let kept = crate::resource::targets_room_kept();
+    let kept = crate::resource::targets_room_kept(memory.map(|[budget, ..]| budget));
     match memory {
         Some([budget, used, ..]) if u128::from(used + kept) * 100 < u128::from(budget) * 80 => {
             SPARE_WITH_ROOM
@@ -951,21 +951,29 @@ pub(crate) fn allocation_info(
 }
 
 /// The most blocks of textures there are (`VICTORY_TEXTURE_POOL_MB`, 0: no
-/// limit; on NVIDIA 1,536 MB by default, elsewhere none).
+/// limit; on NVIDIA by default one eighth of the reported local-memory budget,
+/// capped at the 1,536 MB measured on a 12 GB card; elsewhere none).
 ///
-/// On a 12 GB NVIDIA card the pool grew to 58-60 blocks while the world
-/// loaded, and some 1.8 GB of them stayed holes between textures still in use:
-/// no block was ever given back. The card stayed full, and NVIDIA's driver
-/// moved memory the card writes every frame out to RAM when it needed more
-/// (2-7 GB/s over PCIe, 16 frames a second down to 5-7, RTX 4070, driver 615).
+/// The cap avoids the holes between live textures that once left the card
+/// without room for allocations made every frame. Scaling the default keeps
+/// the same share on 8 GB cards instead of reserving the full 1,536 MB.
 fn texture_blocks_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let nvidia = crate::host::host().is_some_and(|h| h.nvidia());
+        let host = crate::host::host();
+        let nvidia = host.is_some_and(|h| h.nvidia());
+        let default_mb = if nvidia {
+            host.and_then(|h| h.video_memory())
+                .map(|memory| (memory[0] >> 20) / 8)
+                .unwrap_or(1536)
+                .min(1536)
+        } else {
+            0
+        };
         let mb = std::env::var("VICTORY_TEXTURE_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(if nvidia { 1536 } else { 0 });
+            .unwrap_or(default_mb);
         if mb == 0 {
             return u64::MAX;
         }
