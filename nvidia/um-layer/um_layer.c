@@ -260,6 +260,7 @@ typedef struct Device {
    VkPhysicalDevice physical;
    VkPhysicalDeviceMemoryProperties memory;
    bool um; /* victory's own device: its memory is title memory */
+   bool stats; /* VICTORY_UM_PIPELINE_STATS: pipeline statistics offered */
    PFN_vkGetDeviceProcAddr gdpa;
    PFN_vkSetDeviceLoaderData set_loader_data;
 
@@ -295,6 +296,8 @@ typedef struct Device {
    F(DestroyPipelineCache);
    F(DestroyPipeline);
    F(CreateComputePipelines);
+   F(GetPipelineExecutablePropertiesKHR);
+   F(GetPipelineExecutableStatisticsKHR);
    F(CreateGraphicsPipelines);
    F(CreateShaderModule);
    F(DestroyShaderModule);
@@ -1776,6 +1779,22 @@ supports_extension(Instance *i, VkPhysicalDevice physical, const char *name)
 
 static void places_start(Device *d);
 
+/* VICTORY_UM_PIPELINE_STATS=<bytes>: for every compute pipeline whose SPIR-V
+ * is at least that long, a copy is made apart (no cache, statistics captured)
+ * and the driver's statistics of it told: registers, local (private) memory
+ * per thread, shared memory, spills. The pipeline itself is made as before.
+ * -1: off. */
+static long
+stats_min(void)
+{
+   static long v = -2;
+   if (v == -2) {
+      const char *s = getenv("VICTORY_UM_PIPELINE_STATS");
+      v = s && *s ? atol(s) : -1;
+   }
+   return v;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *alloc,
                    VkDevice *out)
@@ -1800,7 +1819,7 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
    /* What the layer needs of the device: dma-buf memory on both; on a card
     * device, sparse buffers, timeline semaphores and a queue of its own. */
    VkDeviceCreateInfo patched = *info;
-   const char **names = calloc(info->enabledExtensionCount + 3, sizeof(char *));
+   const char **names = calloc(info->enabledExtensionCount + 4, sizeof(char *));
    memcpy(names, info->ppEnabledExtensionNames, info->enabledExtensionCount * sizeof(char *));
    uint32_t name_count = info->enabledExtensionCount;
    const char *wanted[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
@@ -1826,6 +1845,17 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
       pipebin_features.pNext = (void *)patched.pNext;
       patched.pNext = &pipebin_features;
       pipebin_on = true;
+   }
+   VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR stats_features = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+   bool stats_on = false;
+   if (stats_min() >= 0 && supports_extension(inst, physical, "VK_KHR_pipeline_executable_properties")) {
+      if (!has_extension(names, name_count, "VK_KHR_pipeline_executable_properties"))
+         names[name_count++] = "VK_KHR_pipeline_executable_properties";
+      stats_features.pipelineExecutableInfo = VK_TRUE;
+      stats_features.pNext = (void *)patched.pNext;
+      patched.pNext = &stats_features;
+      stats_on = true;
    }
    patched.enabledExtensionCount = name_count;
    patched.ppEnabledExtensionNames = names;
@@ -1999,11 +2029,17 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
    F(DestroyPipelineCache);
    F(DestroyPipeline);
    F(CreateComputePipelines);
+   F(GetPipelineExecutablePropertiesKHR);
+   F(GetPipelineExecutableStatisticsKHR);
    F(CreateGraphicsPipelines);
    F(CreateShaderModule);
    F(DestroyShaderModule);
 #undef F
    places_start(d);
+   d->stats = stats_on && d->GetPipelineExecutablePropertiesKHR && d->GetPipelineExecutableStatisticsKHR;
+   if (stats_min() >= 0)
+      fprintf(stderr, "um-layer: pipeline statistics (VICTORY_UM_PIPELINE_STATS, from %ld bytes of SPIR-V): %s\n",
+              stats_min(), d->stats ? "on" : "not offered");
    if (pipebin_on) {
 #define G(name) d->name = (PFN_vk##name)gdpa(*out, "vk" #name)
       G(GetPipelineKeyKHR);
@@ -3379,6 +3415,8 @@ typedef struct Code {
    uint32_t code[];
 } Code;
 static Map module_code;
+/* VICTORY_UM_PIPELINE_STATS: each module's SPIR-V bytes. */
+static Map module_size;
 
 static bool
 inline_spirv(void)
@@ -3423,7 +3461,12 @@ layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info, 
          free(old);
       }
    }
-   if (!r && pipedump) {
+   if (!r && stats_min() >= 0) {
+      pthread_mutex_lock(&pipes_lock);
+      map_put(&module_size, (uint64_t)*out, (void *)(uintptr_t)info->codeSize);
+      pthread_mutex_unlock(&pipes_lock);
+   }
+   if (!r && (pipedump || stats_min() >= 0)) {
       const uint64_t h = fnv(0xcbf29ce484222325ull, info->pCode, info->codeSize);
       pthread_mutex_lock(&pipes_lock);
       map_put(&module_hash, (uint64_t)*out, (void *)(uintptr_t)h);
@@ -3564,6 +3607,88 @@ pipebin_compute(Device *d, VkDevice device, VkPipelineCache cache, const VkCompu
    return r;
 }
 
+/* VICTORY_UM_PIPELINE_STATS: the driver's statistics of a compute pipeline,
+ * from a copy made apart (no cache, statistics captured); the pipeline the
+ * caller asked for is left as it was made. */
+static void
+pipeline_stats(Device *d, VkDevice device, const VkComputePipelineCreateInfo *info)
+{
+   const VkShaderModuleCreateInfo *inline_code = find(info->stage.pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+   size_t size = 0;
+   if (inline_code) {
+      size = inline_code->codeSize;
+   } else {
+      pthread_mutex_lock(&pipes_lock);
+      size = (uintptr_t)map_get(&module_size, (uint64_t)info->stage.module);
+      pthread_mutex_unlock(&pipes_lock);
+   }
+   if ((long)size < stats_min())
+      return;
+   VkComputePipelineCreateInfo ci = *info;
+   ci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+   ci.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+   /* (With flags of 64 bits in the chain those count, not ci.flags.) */
+   VkPipelineCreateFlags2CreateInfoKHR *flags2 =
+      (VkPipelineCreateFlags2CreateInfoKHR *)find(ci.pNext, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR);
+   VkPipelineCreateFlags2KHR saved = 0;
+   if (flags2) {
+      saved = flags2->flags;
+      flags2->flags = (saved | VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR) &
+                      ~(VkPipelineCreateFlags2KHR)VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR;
+   }
+   VkPipeline p;
+   VkResult r = d->CreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, NULL, &p);
+   if (flags2)
+      flags2->flags = saved;
+   if (r) {
+      fprintf(stderr, "um-layer: pipeline stats: the copy was not made (%d)\n", r);
+      return;
+   }
+   VkPipelineInfoKHR pi = {VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, NULL, p};
+   uint32_t n = 0;
+   d->GetPipelineExecutablePropertiesKHR(device, &pi, &n, NULL);
+   VkPipelineExecutablePropertiesKHR props[8];
+   if (n > 8)
+      n = 8;
+   for (uint32_t e = 0; e < n; e++)
+      props[e] = (VkPipelineExecutablePropertiesKHR){VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR};
+   d->GetPipelineExecutablePropertiesKHR(device, &pi, &n, props);
+   const uint64_t h = stage_hash(&info->stage);
+   for (uint32_t e = 0; e < n; e++) {
+      VkPipelineExecutableInfoKHR ei = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, NULL, p, e};
+      uint32_t m = 0;
+      d->GetPipelineExecutableStatisticsKHR(device, &ei, &m, NULL);
+      VkPipelineExecutableStatisticKHR *st = calloc(m ? m : 1, sizeof(*st));
+      if (!st)
+         break;
+      for (uint32_t k = 0; k < m; k++)
+         st[k].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+      d->GetPipelineExecutableStatisticsKHR(device, &ei, &m, st);
+      char line[4096];
+      int at = snprintf(line, sizeof(line), "um-layer: pipeline stats spirv=%016llx bytes=%zu %s:",
+                        (unsigned long long)h, size, props[e].name);
+      for (uint32_t k = 0; k < m && at < (int)sizeof(line) - 64; k++) {
+         switch (st[k].format) {
+         case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+            at += snprintf(line + at, sizeof(line) - at, " %s=%u;", st[k].name, st[k].value.b32);
+            break;
+         case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+            at += snprintf(line + at, sizeof(line) - at, " %s=%lld;", st[k].name, (long long)st[k].value.i64);
+            break;
+         case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+            at += snprintf(line + at, sizeof(line) - at, " %s=%llu;", st[k].name,
+                           (unsigned long long)st[k].value.u64);
+            break;
+         default:
+            at += snprintf(line + at, sizeof(line) - at, " %s=%g;", st[k].name, st[k].value.f64);
+         }
+      }
+      fprintf(stderr, "%s\n", line);
+      free(st);
+   }
+   d->DestroyPipeline(device, p, NULL);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                              const VkComputePipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
@@ -3644,6 +3769,9 @@ layer_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t co
    pipes_count(0, cache, ns);
    for (uint32_t i = 0; i < count; i++)
       dump_compute(&infos[i], ns);
+   if (!r && d->stats)
+      for (uint32_t i = 0; i < count; i++)
+         pipeline_stats(d, device, &infos[i]);
    /* VICTORY_UM_PIPECHECK=1: a compute pipeline that took over a second is made
     * again from a cache of the data its own making left; fast means the driver
     * keeps such pipelines in its cache data. */
