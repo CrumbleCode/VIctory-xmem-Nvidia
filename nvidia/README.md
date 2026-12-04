@@ -223,6 +223,16 @@ scale's pipelines alone):
 | 0.58 | 1484x835 | 17.5, 17.4 | 16.0, 15.3 | 8.60 GB |
 | 0.5 | 1280x720 | 17.2, 18.6 | 15.3, 15.5 | 8.35 GB |
 
+On 2026-12-04, ray tracing off (now the default), the same way on the two
+replays of the frame-rate table (README), a fill run and a measured one at
+0.5 each: the open world 19.6-20.3 frames a second over 12-60 s against
+16.3-17.0 at 2/3, the prison 25.0-25.4 over 85-125 s against 20.1-21.4. The
+card is still 98-99 % busy at 0.5: the passes that do not scale with the
+pixels (the commands and the ~670 barriers that each wait for the card to
+drain) hold the rest of the frame. No pipelines were made that the default
+scale does not make: the prepared pipelines came from their blobs as at 2/3
+(5,120, 34 ms each).
+
 The picture is softer at 0.5 and otherwise right (no black frames, no
 garbage). Before the embedded samplers' places (above) the same scale ran
 at 13-14 frames a second with the picture black for minutes, ~1,900 compute

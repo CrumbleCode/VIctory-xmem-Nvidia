@@ -58,12 +58,20 @@ the world is ready, the prison 85-125 s.
 | Open world | on (`VICTORY_BVH_BUILDER=1`) | 15.2-17.8 | 8.7-13.3 | 75-115 ms | 2 |
 | Prison | off (default) | 20.1-21.4 | 17.7-18.2 | 55-57 ms | 2 |
 | Prison | on (`VICTORY_BVH_BUILDER=1`) | 15.6-17.1 | 13.0-15.8 | 63-77 ms | 2 |
+| Open world, 12-60 s | off, render scale 2/3 (default) | 16.3-17.0 | 14.9-15.5 | 64-67 ms | 3 |
+| Open world, 12-60 s | off, `VICTORY_RENDER_SCALE=0.5` | 19.6-20.3 | 16.7-19.0 | 53-60 ms | 2 |
+| Prison | off, `VICTORY_RENDER_SCALE=0.5` | 25.0-25.4 | 22.2-23.0 | 44-45 ms | 2 |
 
 With ray tracing off the frame line counts ~170-400 dropped dispatches a
 frame: those are the structure builder's, left out on purpose ("without rays,
 per frame" in the log). `VICTORY_RENDER_SCALE=0.5` (1280x720 inside
-2560x1440) was ~5-13 % faster when last measured (2026-12-02, ray tracing
-on), with a softer picture.
+2560x1440, ray tracing off) gives 17-24 % more frames a second with a
+slightly softer picture (lettering, hair) and nothing else changed; it is an
+option, the default stays 2/3. It makes no pipelines of its own since the
+embedded samplers keep their places (d4ddd5f): its runs made the same
+prepared pipelines from their blobs as the default's. (The open world's
+0.5 rows are taken over 12-60 s: one of its replays held a loading stall in
+5-35 s.)
 
 ## Tested on
 
@@ -150,7 +158,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
 | `VICTORY_BVH_BUILDER=1` | Ray tracing on (off by default: ~4-6 fps more without it; a light estimate stands in) |
-| `VICTORY_RENDER_SCALE=0.5` | The title's render scale (2/3 by default): 0.5 is 1280x720 inside 2560x1440, ~5-13 % more frames a second, a softer picture ([nvidia/README.md](nvidia/README.md)) |
+| `VICTORY_RENDER_SCALE=0.5` | The title's render scale (2/3 by default): 0.5 is 1280x720 inside 2560x1440, 17-24 % more frames a second with ray tracing off, a slightly softer picture ([nvidia/README.md](nvidia/README.md)) |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `MUTE=1` | No sound |
 | `AUTO_ENTER=1` | Pass the account screen by itself (Enter through the stand-in pad until the world draws; `AUTO_ENTER=xtest`: X11 key events to the window, as before) |
