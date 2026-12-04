@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -187,12 +187,38 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
 }
 
+/// What one look for textures to let go does (`resource::let_go_idle`).
 pub(crate) struct Keep {
+    /// How long a host copy must have been idle to count as idle at all:
+    /// for the blocks that go back to the card whole and the textures
+    /// outside blocks, by what the card holds.
     pub(crate) idle_ms: u64,
+    /// Bytes to give back to the card.
     pub(crate) back: u64,
+    /// Bytes of room to make inside the blocks that stay (`u64::MAX`: none
+    /// is wanted, textures are kept for minutes).
     pub(crate) room: u64,
+    /// How long a host copy must have been idle to go for that room: never
+    /// under `idle_ms`.
+    pub(crate) room_ms: u64,
 }
 
+/// The look's plan from the card's memory: `used` of `budget`, `kept` free
+/// for render targets not made yet, `coming_back` already let go and on its
+/// way to the card, `free` in our own texture blocks that still take
+/// textures, and whether more textures are admitted (`open`).
+///
+/// What goes back to the card (`back`, `idle_ms`) follows what the card
+/// holds, free space of our blocks included: that space is the card's only
+/// once its block is given back, and giving blocks back is what keeps the
+/// card under the line where admissions close.
+///
+/// What goes for room inside the blocks (`room`, `room_ms`) follows what
+/// textures hold, as [`vram_keep`] says of its `used`: free space in a block
+/// is room already. By the card's share alone, a card at 88 % with 12 % of
+/// it free in our blocks let textures go after 2 s idle at each look that
+/// found them over 80 %, where 4 s is meant up to 86 % (201,938 let go and
+/// 18.4 GB uploaded again in the 500 s of play-20261202-0250).
 pub(crate) fn vram_plan(
     budget: u64,
     used: u64,
@@ -208,6 +234,7 @@ pub(crate) fn vram_plan(
             idle_ms,
             back: 0,
             room: u64::MAX,
+            room_ms: idle_ms,
         };
     }
     if !open {
@@ -216,16 +243,18 @@ pub(crate) fn vram_plan(
             idle_ms,
             back,
             room,
+            room_ms: idle_ms,
         };
     }
-    let room = match vram_keep(budget, settled.saturating_sub(free) + kept) {
-        (_, u64::MAX) => 0,
-        (_, room) => room,
+    let (room_ms, room) = match vram_keep(budget, settled.saturating_sub(free) + kept) {
+        (_, u64::MAX) => (idle_ms, 0),
+        (room_ms, room) => (room_ms.max(idle_ms), room),
     };
     Keep {
         idle_ms,
         back,
         room,
+        room_ms,
     }
 }
 
@@ -1426,6 +1455,26 @@ fn plane_pass() -> Option<&'static PlanePass> {
     .as_ref()
 }
 
+/// Tells the log the name vkd3d-proton and the timing tools know a shader of
+/// ours by (FNV-1 of its bytecode), with the first line of its source that
+/// says something, so that a timed pass can be told from the title's.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn tell_label(what: &str, source: &str, code: &[u8]) {
+    let label = code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        h.wrapping_mul(0x100_0000_01b3) ^ u64::from(b)
+    });
+    let source: String = source
+        .lines()
+        .filter(|l| l.starts_with("#define"))
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
+    tracing::info!("shader of ours {label:016x}: {what}, {source}");
+}
+
 /// Compiles function `entry` of `source` for `target` with the system's
 /// compiler, as the indirect-argument clamp is (`crate::indirect`).
 pub(crate) fn compile(
@@ -1471,6 +1520,9 @@ pub(crate) fn compile(
     let bytes = unsafe {
         std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
     };
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: a literal's name.
+    tell_label(&unsafe { entry.to_string() }.unwrap_or_default(), source, bytes);
     Ok(bytes.to_vec())
 }
 
@@ -2156,6 +2208,11 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// The host copies this list's copies and resolves write, each with the
+    /// subresources as [`crate::texture::GpuWritten::record`] gave them:
+    /// told to the host copy once more when the list is submitted
+    /// (`HostList::note_gpu_written`).
+    copied_into: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
@@ -3039,6 +3096,7 @@ fn relay_worker() {
             "no event for the thread that lands submissions sent ahead"
         ));
     };
+    let mut failed_waits = 0u64;
     loop {
         let next = {
             let mut line = line();
@@ -3081,12 +3139,38 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
+                let failed = match unsafe { host.fence.SetEventOnCompletion(target, event) } {
+                    Err(e) => Some(format!("SetEventOnCompletion: {e}")),
+                    Ok(()) => {
+                        // SAFETY: this thread's event, never closed.
+                        let status = unsafe { WaitForSingleObject(event, INFINITE) };
+                        (status != WAIT_OBJECT_0).then(|| {
+                            let e = std::io::Error::last_os_error();
+                            format!("WaitForSingleObject: {:#x}, {e}", status.0)
+                        })
+                    }
                 };
-                if waited.is_err() {
+                // Reported, and tried again: nothing lands by it, as the
+                // fence's value is read anew above. (The 1st, 2nd, 4th, 8th
+                // ... failure, so that the log does not fill.)
+                if let Some(what) = failed {
+                    failed_waits += 1;
+                    if failed_waits.is_power_of_two() {
+                        // SAFETY: plain queries.
+                        let (completed, removed) = unsafe {
+                            (
+                                host.fence.GetCompletedValue(),
+                                host.device.GetDeviceRemovedReason().err(),
+                            )
+                        };
+                        tracing::error!(
+                            target_value = target,
+                            completed,
+                            ?removed,
+                            failed_waits,
+                            "relay: the wait for the card failed, trying again: {what}"
+                        );
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3679,8 +3763,13 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                // `u64::MAX` is no value the card reaches: it is what the fence
+                // answers when the device is gone.
+                // SAFETY: plain queries.
+                if unsafe {
+                    self.device.GetDeviceRemovedReason().is_err()
+                        || self.fence.GetCompletedValue() == u64::MAX
+                } {
                     let runs: Vec<&HostList> = flights
                         .iter()
                         .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
@@ -5763,6 +5852,32 @@ impl HostList {
             .push(Step::Host(Box::new(work), (from, from + len)));
     }
 
+    /// A copy or resolve this list records writes subresource `sub` (`None`:
+    /// every one) of title texture `resource` on the host. Its host copy
+    /// learns it at once, for the uploads asked for from here on
+    /// (`crate::texture::upload_from`), and once more when this list is
+    /// submitted, for the uploads of the lists submitted after it
+    /// (`crate::texture::PreludeUpload::finish_refresh`). The list holds the
+    /// host copy until it is reset, as it does every texture it names.
+    pub(crate) fn note_gpu_written(&self, resource: crate::object::This, sub: Option<u32>) {
+        if !crate::texture::keep_gpu_written() {
+            return;
+        }
+        let Some(copy) = crate::resource::made_copy(resource) else {
+            return;
+        };
+        let written = copy.gpu_written.record(sub);
+        if written == 0 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        match deferred.copied_into.last_mut() {
+            // (A bake copies level after level into one texture.)
+            Some((last, mask)) if std::sync::Arc::ptr_eq(last, &copy) => *mask |= written,
+            _ => deferred.copied_into.push((copy, written)),
+        }
+    }
+
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted and records its upload on the prelude if changed, keeping
     /// both staging and host texture alive until the list is reset.
@@ -5910,6 +6025,14 @@ impl HostList {
             if let Some(first_upload) = upload.finish_refresh() {
                 uploads.push((upload, first_upload));
             }
+        }
+        // What this list's copies and resolves write is written for the lists
+        // submitted after it: their uploads leave those levels out. Told only
+        // now: this list's own uploads, decided above, run on its prelude,
+        // before its copies. (A list submitted again tells it again, which
+        // changes nothing.)
+        for (copy, written) in &self.deferred().copied_into {
+            copy.gpu_written.submit(*written);
         }
         uploads
     }
@@ -7238,14 +7361,19 @@ impl Meter {
                 let [blocks, draining, leaving, gone, refilled] = crate::pool::drains();
                 let [emptied, emptied_bytes, aged, aged_bytes, idle_bytes] =
                     [0, 1, 2, 3, 4].map(|i| crate::resource::LET_GO_FOR[i].load(Ordering::Relaxed));
+                let [in_holes, no_hole] = crate::pool::in_holes();
                 tracing::info!(
                     "texture blocks: {blocks} alive, {draining} being emptied ({leaving} of them with nothing left but what \
                          the card still runs), {gone} given back to the card since the start, {refilled} taken into use again for \
                          want of room elsewhere; host copies let go since the start: {emptied} to empty blocks ({} MB), \
-                         {aged} for room or age ({} MB); {} MB of host copies nothing showed at the last look under pressure",
+                         {aged} for room or age ({} MB); {} MB of host copies nothing showed at the last look under pressure; \
+                         without room, since the start {in_holes} textures put in free space of blocks already made, {no_hole} \
+                         found none; room line {}% of the budget, {}% with texture blocks' free space taken off",
                     emptied_bytes >> 20,
                     aged_bytes >> 20,
-                    idle_bytes >> 20
+                    idle_bytes >> 20,
+                    crate::resource::room_cap_percent(),
+                    crate::resource::room_percent()
                 );
             }
             {
@@ -8718,6 +8846,37 @@ mod batch {
         assert_eq!(vram_keep(100 * gib, 88 * gib), (2_000, 384 << 20));
         assert_eq!(vram_keep(100 * gib, 95 * gib), (1_200, 512 << 20));
         assert_eq!(vram_keep(0, 7).0, 5_000);
+    }
+
+    #[test]
+    fn room_in_blocks_goes_by_what_textures_hold() {
+        use super::vram_plan;
+        let gib = 1u64 << 30;
+        let plan = |used: u64, free: u64, open: bool| {
+            let k = vram_plan(100 * gib, used * gib, 0, 0, free * gib, open);
+            (k.idle_ms, k.back, k.room_ms, k.room)
+        };
+        // Under 80 % of the card: kept for minutes, nothing goes back.
+        assert_eq!(plan(79, 0, true), (600_000, 0, 600_000, u64::MAX));
+        // The card at 88 %, textures at 76 %: blocks go back as before, no
+        // texture goes for room.
+        assert_eq!(plan(88, 12, true), (2_000, 384 << 20, 2_000, 0));
+        // Textures at 82 %: room is made of what was idle 4 s, not 2.
+        assert_eq!(plan(88, 6, true), (2_000, 384 << 20, 4_000, 192 << 20));
+        // No free space in blocks: the card's share and the textures' agree.
+        assert_eq!(plan(88, 0, true), (2_000, 384 << 20, 2_000, 384 << 20));
+        // Admissions closed: by the card alone, free space or not.
+        assert_eq!(plan(88, 12, false), (2_000, 384 << 20, 2_000, 384 << 20));
+        assert_eq!(plan(95, 12, false), (1_200, 512 << 20, 1_200, 512 << 20));
+        // Never sooner for room than for the card, whatever is asked.
+        for used in 70..100 {
+            for free in 0..30 {
+                for open in [false, true] {
+                    let (idle_ms, _, room_ms, _) = plan(used, free, open);
+                    assert!(room_ms >= idle_ms, "{used} {free} {open}");
+                }
+            }
+        }
     }
 
     #[test]

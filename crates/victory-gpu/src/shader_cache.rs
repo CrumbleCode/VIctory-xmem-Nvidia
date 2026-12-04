@@ -89,6 +89,7 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // So are the switches of the ray tracing structures.
         for name in [
+            "VICTORY_MESH_EARLY_STORES",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_PACK16",
@@ -103,6 +104,10 @@ fn build() -> [u8; 32] {
             "VICTORY_GATHER_LEVEL_CONST",
             "VICTORY_FRONT_FACE_FLOAT",
             "VICTORY_VIEW_IDENTITY",
+            "VICTORY_WAVE_PAIRS",
+            "VICTORY_PAIR_MEET",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_QUAD_GUARD",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

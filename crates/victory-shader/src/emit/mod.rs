@@ -122,6 +122,8 @@ mod waterfall_tests;
 mod wave;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(test)]
+mod wave64_reference;
 pub mod write_pages;
 
 use crate::dxbc::{Container, FourCC};
@@ -130,7 +132,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, host_settings, quad_guard_on, set_host_max_wave, set_host_rdna,
+    set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -514,6 +517,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    if let Some(shader) = two_lanes_a_thread(&c, &native) {
+        return Ok(shader);
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -522,6 +528,85 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let io = io::raise(&p, &native)?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
+}
+
+/// The compute programs run as two console lanes a thread ([`two_lanes_a_thread`]), by the
+/// start of their containers' hashes: the decal heap's defragmenter in its two builds, whose
+/// two console waves a group are four host waves that meet about 75 times otherwise. As four
+/// meeting waves both give, on heaps where the console's result does not depend on how the
+/// waves take turns, another one than the console's (wave64_reference's card test, with
+/// `VICTORY_WAVE_PAIRS=0`); two lanes a thread, both give the console's.
+const TWO_LANES: [&str; 2] = ["02384a60fda6f2d0", "22338086ea4c5364"];
+
+/// Whether every pixel program the console tests depth before keeps that early test (on
+/// unless `VICTORY_EARLY_DEPTH=0`, which leaves it to the cell-window prepass alone). Part of
+/// the translation: the shader cache keys on it.
+fn early_depth_everywhere() -> bool {
+    crate::envs::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0")
+}
+
+/// Whether `container` is taken as two console lanes a thread: one of [`TWO_LANES`], or of the
+/// hashes `VICTORY_WAVE_PAIRS=<hash>,...` names instead (`0`: none). Part of the translation:
+/// the shader cache keys on it.
+fn wants_two_lanes(container: &[u8]) -> bool {
+    let hash = blake3::hash(container).to_hex();
+    match crate::envs::var("VICTORY_WAVE_PAIRS") {
+        Ok(list) => list.split(',').any(|h| h.len() >= 8 && hash.starts_with(h.trim())),
+        Err(_) => TWO_LANES.iter().any(|h| hash.starts_with(h)),
+    }
+}
+
+pub(crate) fn two_lanes_on() -> bool {
+    lower::two_lanes().is_some()
+}
+
+/// A console wave64 program on a host of 32-lane waves as a wave32 one of half as many
+/// threads, each of them two lanes of the console's ([`crate::ir::build_pairs`]): a host wave
+/// is a console wave, and no host waves meet. `None` where it does not apply or the program is
+/// refused: the other forms take it.
+fn two_lanes_a_thread(c: &Container, native: &NativeProgram) -> Option<HostShader> {
+    let crate::native::StageIo::Cs(cs) = &native.io else {
+        return None;
+    };
+    let group = cs.threads.iter().product::<u32>();
+    if native.stage != HwStage::Cs
+        || !native.wave64
+        || lower::host_max_wave() != 32
+        || group == 0
+        || group % 64 != 0
+        || !wants_two_lanes(c.bytes)
+    {
+        return None;
+    }
+    let made = || -> Result<(HostShader, Option<u32>), ShaderError> {
+        let p = crate::spill::build_pairs(native)?;
+        let half = NativeProgram { wave64: false, vgprs: 2 * native.vgprs, ..native.clone() };
+        // Every branch on lane masks as the console takes it, the wave together: a thread is
+        // two lanes, which may want to go apart, and EXEC is data in every block.
+        let lanes = structure::structure(&p)?;
+        let wide: std::collections::HashSet<usize> =
+            (0..lanes.wave_any.len()).filter(|&b| lanes.wave_any[b].is_some()).collect();
+        let st = structure::structure_wide(&p, &wide)?;
+        let res = resource::track(&p, &half.layout, half.stage, Some(&st))?;
+        let io = io::raise(&p, &half)?;
+        emit_program(c, &half, &p, &st, &io, &res)
+    };
+    let made = lower::with_two_lanes(cs.threads, made);
+    let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
+    match made {
+        Ok((shader, wave)) if wave != Some(64) => {
+            if why {
+                eprintln!("TWO-LANES taken: wave {wave:?}");
+            }
+            Some(shader)
+        }
+        other => {
+            if why {
+                eprintln!("TWO-LANES refused: {:?}", other.map(|(_, wave)| wave));
+            }
+            None
+        }
+    }
 }
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of
@@ -949,9 +1034,14 @@ fn emit_program(
         }
         _ => 0,
     };
-    // The cell-window prepass must test depth before the shader runs.
-    // With the late test, the pane is visible across the character's hair
-    // (VI-BR-PORT 34ceddaa and ed21d00d). Limit the change to that program.
+    // A pixel program the console tests depth before (DB_SHADER_CONTROL's
+    // DEPTH_BEFORE_SHADER) and that exports neither depth, stencil nor
+    // coverage keeps that early test (ForceEarlyDepthStencil): without it the
+    // host tests after any program that writes unordered views or discards,
+    // so their writes land for pixels the test then rejects, and occluded
+    // pixels are shaded. With the late test the cell-window pane is visible
+    // across the character's hair (VI-BR-PORT 34ceddaa and ed21d00d).
+    // `VICTORY_EARLY_DEPTH=0`: only that program.
     const CELL_WINDOW_PREPASS: &str =
         "d16aa6328e7f5025ea1252a86a511e4d8dc2a674a8c77aa0db7d8f4c66b51cb9";
     const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
@@ -962,7 +1052,8 @@ fn emit_program(
             if db_shader_control & DEPTH_BEFORE_SHADER != 0
                 && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
     ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
-        && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
+        && (early_depth_everywhere()
+            || blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS);
     let l = lds_whole::with(lds_whole::applies_to(c.bytes), || lower::lower_with_exits(
         &lower::Parts {
             native,

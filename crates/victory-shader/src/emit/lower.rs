@@ -30,6 +30,20 @@ mod halves;
 
 type Why = &'static str;
 
+/// Enable guarded DPP pixel quad reads with `1`, or those reads plus pixel
+/// `ds_swizzle` quad reads with `2`. Off by default.
+pub fn quad_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "1" || v == "2")
+    })
+}
+
+fn quad_guard_swizzle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "2"))
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -419,6 +433,19 @@ fn inline_f16(c: u8) -> u32 {
     [
         0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118,
     ][usize::from(c - 240)]
+}
+
+/// The bits of inline float constant `c` (240..=248) in a 64-bit operand,
+/// integer or float: the double. LLVM's AMDGPU disassembler decodes these
+/// codes with one table for its 64-bit integer and float operand types, and
+/// its code generator encodes a 64-bit integer with those bits as the
+/// constant. 1/(2 pi) is 0x3fc45f306dc9c882, LLVM's value (`1.0 / TAU`
+/// gives 0x3fc45f306dc9c883).
+fn inline_f64(c: u8) -> u64 {
+    match c {
+        248 => 0x3FC4_5F30_6DC9_C882,
+        _ => [0.5f64, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0][usize::from(c - 240)].to_bits(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1963,6 +1990,26 @@ pub(super) fn with_pair_meetings<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+thread_local! {
+    /// Set by [`with_two_lanes`]: the console's thread group.
+    static TWO_LANES: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` with the program it lowers split into two console lanes a thread
+/// ([`crate::ir::build_pairs`]): the console's group of `threads` runs as a host group of
+/// half as many threads, whose thread t of a host wave holds console lanes t and t + 32.
+pub(super) fn with_two_lanes<R>(threads: [u32; 3], f: impl FnOnce() -> R) -> R {
+    let was = TWO_LANES.replace(Some(threads));
+    let r = f();
+    TWO_LANES.set(was);
+    r
+}
+
+/// The console's thread group under [`with_two_lanes`].
+pub(crate) fn two_lanes() -> Option<[u32; 3]> {
+    TWO_LANES.get()
+}
+
 /// Whether [`with_pair_meetings`] is in effect on this thread.
 pub(super) fn pair_meetings_on() -> bool {
     PAIR_MEETINGS.get()
@@ -2363,7 +2410,10 @@ impl<'a> Lower<'a> {
         let all_lanes_map = all_lane_blocks(x.st);
         let mut maybe_partial_wave = false;
         if let StageIo::Cs(cs) = x.native.io {
-            s.threads = Some(cs.threads);
+            s.threads = Some(match two_lanes() {
+                Some(t) => [t.iter().product::<u32>() / 2, 1, 1],
+                None => cs.threads,
+            });
             // the face programs' accesses past their header's size stay in
             // their own part, the translator's dwords after it (`lds_whole`)
             s.lds_dwords = if super::lds_whole::on() {
@@ -2398,8 +2448,10 @@ impl<'a> Lower<'a> {
                 || lane_constant_masks(p, x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
+            // (thread ids are made of the host wave's lanes)
+            console_lanes |= two_lanes().is_some();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
+            let group = s.threads.unwrap_or(cs.threads).iter().product::<u32>();
             maybe_partial_wave = group % wave != 0;
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
@@ -3639,6 +3691,7 @@ impl<'a> Lower<'a> {
                     .op(self.s.entry, "coverage.i32", Attr::ReadNone, i32t, 91, &[]);
                 return Val::I32(v);
             }
+            Input::ThreadIdInGroup(c) if two_lanes().is_some() => return self.thread_id_of(c & 3, c >> 2),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return self.group_info(),
@@ -6172,8 +6225,11 @@ impl<'a> Lower<'a> {
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        // +0 + acc: the sign of a zero addend comes out of the addition.
-        let sum = self.s.m.bin(c, Bin::Add, zero, acc);
+        // +0 + acc is +0 whatever the sign of a zero addend; written as a
+        // comparison because the host compiler folds the addition to `acc`
+        // (which can be -0).
+        let acc_zero = self.s.m.cmp(c, pred::OEQ, acc, zero);
+        let sum = self.s.m.select(c, acc_zero, zero, acc);
         self.s.m.select(c, z, sum, fused)
     }
 
@@ -7044,6 +7100,9 @@ impl<'a> Lower<'a> {
     /// AMD's ACO reads it: `& 0x3f`, `s_bfe_u32 x, 6 | 6 << 16`). Made from
     /// the console's flat thread index and wave size.
     fn group_info(&mut self) -> Val {
+        if two_lanes().is_some() {
+            return Val::Missing("the thread-group info SGPR with two lanes a thread");
+        }
         let Some([x, y, z]) = self.s.threads else {
             return Val::Missing("the thread-group info SGPR");
         };
@@ -7073,6 +7132,35 @@ impl<'a> Lower<'a> {
         let wave = self.s.m.bin(e, Bin::UDiv, flat, lk);
         let wave = self.s.m.bin(e, Bin::Shl, wave, k6);
         Val::I32(self.s.m.bin(e, Bin::Or, wave, wk))
+    }
+
+    /// With [`two_lanes`]: coordinate `c` in the group of the console thread `copy` (0, 1)
+    /// of this host thread. Host waves are console waves; the threads are relabelled as in
+    /// [`Self::thread_id`], so that the host lane is the console's lane of its half.
+    fn thread_id_of(&mut self, c: u8, copy: u8) -> Val {
+        let Some([x, y, _]) = two_lanes() else {
+            return Val::Missing("a second copy's thread id");
+        };
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (five, six) = (self.s.m.i32(5), self.s.m.i32(6));
+        let wave = self.s.m.bin(e, Bin::LShr, first, five);
+        let base = self.s.m.bin(e, Bin::Shl, wave, six);
+        let lane = self.entry_lane_index();
+        let half = self.s.m.i32(32 * u32::from(copy));
+        let lane = self.s.m.bin(e, Bin::Add, lane, half);
+        let f = self.s.m.bin(e, Bin::Add, base, lane);
+        let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
+        Val::I32(match c {
+            0 => self.s.m.bin(e, Bin::URem, f, xk),
+            1 => {
+                let t = self.s.m.bin(e, Bin::UDiv, f, xk);
+                self.s.m.bin(e, Bin::URem, t, yk)
+            }
+            _ => self.s.m.bin(e, Bin::UDiv, f, xy),
+        })
     }
 
     fn thread_id(&mut self, c: u8) -> Val {
@@ -7296,6 +7384,25 @@ impl<'a> Lower<'a> {
     /// what reaches them.
     fn helpers_read(&self, quad: bool) -> bool {
         quad && self.s.pixel
+    }
+
+    /// Read a pixel quad lane, returning zero if that lane did not run this block.
+    /// The second read of `x` XORed with a fixed marker tests whether the
+    /// neighbour held a value from this branch.
+    fn quad_read_guarded(&mut self, x: V, lanes: [u8; 4]) -> V {
+        let r = self.quad_read(x, lanes);
+        if !self.s.pixel || !quad_guard_on() || lanes == [0, 1, 2, 3] {
+            return r;
+        }
+        let c = self.cur;
+        let magic = self.s.m.i32(0x5AC3_1F27);
+        let marked = self.s.m.bin(c, Bin::Xor, x, magic);
+        let other = self.quad_read(marked, lanes);
+        let c = self.cur;
+        let expect = self.s.m.bin(c, Bin::Xor, r, magic);
+        let ran = self.s.m.cmp(c, pred::EQ, other, expect);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(c, ran, r, zero)
     }
 
     /// `x` of the lane of this lane's quad that `lanes` names for each of
@@ -7522,7 +7629,11 @@ impl<'a> Lower<'a> {
                     [0, 1, 2, 3]
                         .map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
-                self.quad_read(x, lanes)
+                if quad_guard_swizzle_on() {
+                    self.quad_read_guarded(x, lanes)
+                } else {
+                    self.quad_read(x, lanes)
+                }
             } else {
                 let x = match self.active_guard(guard) {
                     Some(g) => {
@@ -9182,12 +9293,17 @@ impl<'a> Lower<'a> {
             l.operand(inst, op)
         };
         let sext16 = |l: &mut Self| l.s.m.i32(i32::from(imm.unwrap_or(0) as i16) as u32);
-        // Dword `h` of 64-bit source `k` (inline constants sign-extend).
+        // Dword `h` of 64-bit source `k` (integer inline constants
+        // sign-extend, float ones are doubles: `inline_f64`).
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
+                }
+                Some(&Operand::Const(code @ 240..=248)) => {
+                    let bits = inline_f64(code) >> (32 * u32::from(h));
+                    Ok(l.s.m.i32(bits as u32))
                 }
                 Some(op) if h == 0 => l.operand(inst, op),
                 Some(Operand::Const(k)) => {
@@ -9734,8 +9850,9 @@ impl<'a> Lower<'a> {
                     "s_min_i32" => pred::SLT,
                     _ => pred::SGT,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                // SCC is the comparison, not whether the result is zero.
+                let first_wins = self.s.m.cmp(c, p, a, b);
+                (self.s.m.select(c, first_wins, a, b), Some(first_wins))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -13028,7 +13145,7 @@ impl<'a> Lower<'a> {
         } else if let Dpp::Row { ctrl, .. } = dpp
             && self.helpers_read(quad)
         {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            self.quad_read_guarded(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else {
             self.read_lane(x, safe_src)
         };
@@ -13100,11 +13217,19 @@ impl<'a> Lower<'a> {
                 let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
                 let product = self.s.m.bin(c, Bin::Mul, a, b);
                 let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
                 let (lo, hi) = self.split64(r);
+                // The carry is `r < c` (unsigned), on the dwords: as one i64
+                // compare, AMD's D3D12 compiler answers wrong where c shares a
+                // register with the second factor (RX 7900 XT); WARP is right.
+                let (xlo, xhi) = self.split64(x);
+                let hi_lt = self.s.m.cmp(c, pred::IULT, hi, xhi);
+                let hi_eq = self.s.m.cmp(c, pred::EQ, hi, xhi);
+                let lo_lt = self.s.m.cmp(c, pred::IULT, lo, xlo);
+                let lo_lt = self.s.m.bin(c, Bin::And, hi_eq, lo_lt);
+                let carry = self.s.m.bin(c, Bin::Or, hi_lt, lo_lt);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
@@ -14177,7 +14302,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A 64-bit source (a register pair; inline constants sign-extend).
+    /// A 64-bit source (a register pair; integer inline constants
+    /// sign-extend, float ones are doubles: [`inline_f64`]).
     fn src64(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -14199,6 +14325,7 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))
             }
+            Operand::Const(k @ 240..=248) => Ok(self.s.m.int_const(i64t, inline_f64(k) as i64)),
             Operand::Const(k @ 128..=208) => {
                 let x = crate::resource::inline(k).ok_or("a special operand")?;
                 Ok(self.s.m.int_const(i64t, i64::from(x as i32)))
@@ -14243,18 +14370,7 @@ impl<'a> Lower<'a> {
                 (self.s.m.i32(lo), self.s.m.i32(hi))
             }
             Operand::Const(c @ 240..=248) => {
-                const INLINE_F64: [f64; 9] = [
-                    0.5,
-                    -0.5,
-                    1.0,
-                    -1.0,
-                    2.0,
-                    -2.0,
-                    4.0,
-                    -4.0,
-                    1.0 / std::f64::consts::TAU,
-                ];
-                let bits = INLINE_F64[(c - 240) as usize].to_bits();
+                let bits = inline_f64(c);
                 (self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32))
             }
             // GFX10 places a 32-bit literal in the high 32 bits of a 64-bit float operand.
