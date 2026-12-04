@@ -28,6 +28,9 @@ if [ "$VICTORY_GPU" = nvidia ]; then
   done
   # DXVK's dxgi reports an NVIDIA card as AMD by default; VIctory picks its paths by the real one.
   export DXVK_CONFIG="dxgi.hideNvidiaGpu = False${DXVK_CONFIG:+; $DXVK_CONFIG}"
+  # Streamline's NVAPI must see the NVIDIA driver; Xalia hides it from the
+  # guest process on some GE-Proton builds.
+  export PROTON_USE_XALIA=${PROTON_USE_XALIA:-0}
   # NVIDIA's own shader cache stops at 1 GB by default and drops the oldest:
   # the title's ~95,000 pipelines take more, and dropped ones are compiled again.
   export __GL_SHADER_DISK_CACHE=1 __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
