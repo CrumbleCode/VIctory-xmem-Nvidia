@@ -419,7 +419,7 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | Setting | Effect |
 |---|---|
 | `VICTORY_GPU=nvidia` | Force the NVIDIA path (picked from the PCI devices otherwise) |
-| `VICTORY_UM_CARD_KEEP_MB=6144` | Card memory left to the host's own resources (default: half the card on NVIDIA, 12 GiB on AMD) |
+| `VICTORY_UM_CARD_KEEP_MB=<MB>` | Card memory left to the host's own resources (default: half the reachable local memory on NVIDIA; 12 GiB on AMD) |
 | `VICTORY_UM_RELEASE_MS=500` | How long a page of title memory in RAM must have been released before the layer takes it off the card ahead of time (`0`: never, the card keeps what it was shown until something else is bound there) |
 | `VICTORY_UM_BIND_FAMILY=<n>` | The queue family the layer's binds go on (default: the first with sparse binding, NVIDIA's graphics family) |
 | `VICTORY_UM_LOG=2` | The layer says more (`0` quiet, `1` two lines every 10 s: binds, submissions that waited for them, the longest flush, split and unaligned pages, card memory handles; the driver's budget and use of each heap and what was allocated through the layer, by kind; since the line before, the longest a bind took from its sending until a submission saw it done, how many took 100 ms or more, and the most sendings not yet done) |
