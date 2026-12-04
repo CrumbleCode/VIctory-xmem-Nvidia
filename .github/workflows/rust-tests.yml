@@ -1,5 +1,7 @@
 name: Rust victory-hle and victory-shader tests
 
+# Keep the shader translator and the PR #9 GPU safety/VRAM regressions exercised on Windows.
+
 on:
   push:
     paths:
