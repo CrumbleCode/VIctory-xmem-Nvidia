@@ -2129,9 +2129,15 @@ thread_local! {
 /// program refused with [`MASK_ELSEWHERE`] and only of such a program, so
 /// no program that translated without it changes.
 pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
-    let before = MASK_OPS_ON_NUMBERS.replace(true);
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MASK_OPS_ON_NUMBERS.set(self.0);
+        }
+    }
+    let restore = Restore(MASK_OPS_ON_NUMBERS.replace(true));
     let result = translate();
-    MASK_OPS_ON_NUMBERS.set(before);
+    drop(restore);
     result
 }
 
