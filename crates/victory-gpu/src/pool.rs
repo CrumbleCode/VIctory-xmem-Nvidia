@@ -225,6 +225,9 @@ struct Block<B> {
     out: u64,
     leaving: u64,
     draining: bool,
+    /// Its pieces lie at multiples of less than 64 KiB ([`small_apart`]): a
+    /// block holds pieces of one kind, and an empty one takes either.
+    small: bool,
 }
 
 struct Pool<B> {
@@ -279,13 +282,14 @@ impl<B: Clone> Pool<B> {
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         let mut dropped = Vec::new();
-        self.take_piece(len, align, now, ripe, true, &mut dropped, &mut make)
+        self.take_piece(len, align, false, now, ripe, true, &mut dropped, &mut make)
     }
 
     fn take_piece(
         &mut self,
         len: u64,
         align: u64,
+        small: bool,
         now: u64,
         ripe: Ripe,
         grow: bool,
@@ -298,7 +302,11 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         dropped.extend(self.rested(now));
-        let ready = |block: &Block<B>| ripe.is(block) && (grow || block.made <= ripe.finished);
+        let ready = |block: &Block<B>| {
+            ripe.is(block)
+                && (grow || block.made <= ripe.finished)
+                && (block.small == small || block.free.whole(BLOCK))
+        };
         let mut found = self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
             let block = block.as_mut().filter(|b| !b.draining && ready(b))?;
             Some((i, block.free.take(len, align)?))
@@ -324,7 +332,10 @@ impl<B: Clone> Pool<B> {
                 .blocks
                 .iter()
                 .enumerate()
-                .filter_map(|(i, b)| Some((b.as_ref()?.made, i)))
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref().filter(|b| b.small == small || b.free.whole(BLOCK))?;
+                    Some((b.made, i))
+                })
                 .collect();
             unripe.sort_unstable();
             found = unripe
@@ -336,7 +347,7 @@ impl<B: Clone> Pool<B> {
             None if !grow => return None,
             None => {
                 let memory = self.grow(now, &mut make)?;
-                let i = self.add(memory, ripe.started);
+                let i = self.add(memory, ripe.started, small);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
         };
@@ -358,10 +369,11 @@ impl<B: Clone> Pool<B> {
             if empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
-                self.add(memory, ripe.started);
+                self.add(memory, ripe.started, small);
             }
         }
         let block = self.blocks[i].as_mut()?;
+        block.small = small;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.out += len;
@@ -393,7 +405,7 @@ impl<B: Clone> Pool<B> {
         block
     }
 
-    fn add(&mut self, memory: B, made: u64) -> usize {
+    fn add(&mut self, memory: B, made: u64, small: bool) -> usize {
         let i = match self.blocks.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
@@ -410,6 +422,7 @@ impl<B: Clone> Pool<B> {
             out: 0,
             leaving: 0,
             draining: false,
+            small,
         });
         i
     }
@@ -607,7 +620,7 @@ pub(crate) fn staging(
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let mut dropped = Vec::new();
-    let taken = lock(&STAGING).take_piece(bytes, 512, now(), Ripe::ALL, true, &mut dropped, || {
+    let taken = lock(&STAGING).take_piece(bytes, 512, false, now(), Ripe::ALL, true, &mut dropped, || {
         let (buffer, data) = host.texture_staging(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
@@ -637,6 +650,8 @@ struct Reclaim {
     references: AtomicU32,
     piece: Piece,
     leaving: AtomicBool,
+    /// Placed at a multiple of less than 64 KiB ([`SMALL`]).
+    small: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -690,6 +705,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            if gone.small {
+                counted_small(gone.piece.len, false);
+            }
             let now = now();
             let mut pool = lock(&TEXTURES);
             if gone.leaving.load(Ordering::Relaxed)
@@ -892,12 +910,13 @@ pub(crate) fn leaving(texture: &ID3D12Resource) {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: bool) {
     let made = Box::into_raw(Box::new(Reclaim {
         methods: &RECLAIM.0,
         references: AtomicU32::new(1),
         piece,
         leaving: AtomicBool::new(false),
+        small,
     }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -975,26 +994,122 @@ fn texture_blocks_most() -> u64 {
     })
 }
 
+/// Whether small textures lie at multiples of 4 KiB in their blocks
+/// (`VICTORY_POOL_SMALL=1`, or its `VICTORY_AB` switch; off: every texture at
+/// a multiple of 64 KiB). Host-side only: not part of the pipelines' key.
+///
+/// Off since upstream took it out after two device losses (AMD, 2026-11-25):
+/// both in a block-compressed 256x256 texture at a 4 KiB multiple that is no
+/// 64 KiB one, never used before, read the moment its slot was made. SandBar
+/// f590af8b found on an RTX 4070 Ti SUPER that a small texture in the same
+/// 64 KiB of a block as one of 64 KiB multiples goes wrong (black walls), and
+/// keeps them apart ([`small_apart`]). NVIDIA 615 (RTX 4070) gives small
+/// textures an alignment of 1 KiB, and vkd3d asks 4 KiB of it unpadded.
+fn small_placement() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_some_and(|v| v == "1"))
+}
+
+/// Whether the textures at multiples of 4 KiB are cut from blocks that hold
+/// only such textures (`VICTORY_POOL_SMALL_APART=0`: from any block): a block
+/// holds one kind, an empty block takes either (SandBar f590af8b: the card maps
+/// a block's memory in pages of one size or the other).
+fn small_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL_APART").is_none_or(|v| v != "0"))
+}
+
+/// Textures at multiples of 4 KiB now: how many, their bytes, and the bytes
+/// they would take at multiples of 64 KiB.
+static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn counted_small(len: u64, made: bool) {
+    let each = [1, len, len.next_multiple_of(64 << 10)];
+    for (n, by) in SMALL.iter().zip(each) {
+        if made {
+            n.fetch_add(by, Ordering::Relaxed);
+        } else {
+            n.fetch_sub(by, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Textures asked at 4 KiB that stayed at 64 KiB, since the start: those the
+/// host gave 4 KiB but no saving ([`small_pays`]), and those it refused 4 KiB
+/// (most of these have a top level past 64 KiB, never small).
+static SMALL_KEPT_WIDE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`SMALL`] and [`SMALL_KEPT_WIDE`] for the texture-blocks line: count, MiB at
+/// 4 KiB, MiB at 64 KiB; kept at 64 KiB for no saving, refused 4 KiB.
+pub(crate) fn small() -> [u64; 5] {
+    let [n, at4k, at64k] = SMALL.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let [no_saving, refused] = SMALL_KEPT_WIDE.each_ref().map(|n| n.load(Ordering::Relaxed));
+    [n, at4k >> 20, at64k >> 20, no_saving, refused]
+}
+
+/// Whether a texture the host places at 4 KiB multiples (`small` bytes) takes
+/// less there than at 64 KiB multiples (`wide` bytes): not when the host pads
+/// it to its 64 KiB size, nor when it fills its 64 KiB anyway. Equal sizes are
+/// the rule (NVIDIA 615 asks 1 KiB of small textures, unpadded).
+fn small_pays(small: u64, wide: u64) -> bool {
+    small != u64::MAX && wide != u64::MAX && small.next_multiple_of(4 << 10) < wide.next_multiple_of(64 << 10)
+}
+
+/// The first small textures' sizes at 4 KiB and at 64 KiB, in the log.
+fn said_small(small: u64, wide: u64, wide_alignment: u64) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(
+            small,
+            wide,
+            wide_alignment,
+            "a small texture: bytes at a 4 KiB multiple, and at its own alignment (VICTORY_POOL_SMALL)"
+        );
+    }
+}
+
 pub(crate) unsafe fn texture_with_growth(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
     grow: bool,
 ) -> Option<ID3D12Resource> {
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most): 64 KiB each otherwise.
+    // Every texture lies at a multiple of 64 KiB, unless `VICTORY_POOL_SMALL=1`
+    // ([`small_placement`]): then a small one (top level of 64 KiB at most) at
+    // a multiple of 4 KiB where the host gives that alignment for it.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = 0;
+    d.Alignment = if small_placement() {
+        u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+    } else {
+        0
+    };
     // SAFETY: plain queries.
     let mut info = allocation_info(device, d);
+    if d.Alignment != 0 && info.SizeInBytes != u64::MAX && info.Alignment == d.Alignment {
+        // A host that pads a small texture to its 64 KiB size saves nothing.
+        let wide = allocation_info(device, D3D12_RESOURCE_DESC { Alignment: 0, ..d });
+        said_small(info.SizeInBytes, wide.SizeInBytes, wide.Alignment);
+        if !small_pays(info.SizeInBytes, wide.SizeInBytes) {
+            SMALL_KEPT_WIDE[0].fetch_add(1, Ordering::Relaxed);
+            d.Alignment = 0;
+            info = wide;
+        }
+    }
     if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+        if d.Alignment != 0 {
+            SMALL_KEPT_WIDE[1].fetch_add(1, Ordering::Relaxed);
+        }
         d.Alignment = 0;
         info = allocation_info(device, d);
     }
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let small = d.Alignment != 0;
     let mut dropped = Vec::new();
     // Past [`texture_blocks_most`] a texture is an allocation of its own:
     // the pool's blocks come back only when every piece has gone, and that
@@ -1003,6 +1118,7 @@ pub(crate) unsafe fn texture_with_growth(
     let taken = lock(&TEXTURES).take_piece(
         info.SizeInBytes,
         info.Alignment.max(1),
+        small && small_apart(),
         now(),
         Ripe::now(),
         grow,
@@ -1048,7 +1164,10 @@ pub(crate) unsafe fn texture_with_growth(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            if small {
+                counted_small(piece.len, true);
+            }
+            give_back_with(&made, piece, small);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1085,6 +1204,52 @@ pub(crate) unsafe fn texture_with_growth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small texture goes to a 4 KiB multiple only when that takes less.
+    #[test]
+    fn small_placement_only_where_it_saves() {
+        // Unpadded, as NVIDIA 615 gives them: BC1 128x128 with its levels, and
+        // one level of 32 KiB.
+        assert!(small_pays(13312, 13312));
+        assert!(small_pays(32768, 32768));
+        // Fills its 64 KiB either way: one level of 64 KiB.
+        assert!(!small_pays(65536, 65536));
+        // A BC7 256x256 with its levels: 88 KiB against 128 KiB.
+        assert!(small_pays(89600, 89600));
+        // Padded by the host to its 64 KiB alignment: 13312 + 60 KiB.
+        assert!(!small_pays(13312 + (60 << 10), 13312));
+        // Refused either way.
+        assert!(!small_pays(u64::MAX, 13312));
+        assert!(!small_pays(13312, u64::MAX));
+    }
+
+    /// Pieces at 4 KiB multiples and pieces of 64 KiB multiples never share a
+    /// block while it holds anything; an emptied block takes either kind.
+    #[test]
+    fn small_and_wide_pieces_keep_to_blocks_of_their_kind() {
+        let mut pool: Pool<u32> = Pool::new(8);
+        let mut dropped = Vec::new();
+        let mut take = |pool: &mut Pool<u32>, len: u64, small: bool, now: u64, made: u32| {
+            let align = if small { 4096 } else { 64 << 10 };
+            pool.take_piece(len, align, small, now, Ripe::ALL, true, &mut dropped, || Some(made))
+                .map(|(piece, memory, _)| (piece, memory))
+        };
+        let (a, a_mem) = take(&mut pool, 20 << 10, true, 0, 1).unwrap();
+        let (b, b_mem) = take(&mut pool, 64 << 10, false, 0, 2).unwrap();
+        assert_ne!(a.block(), b.block(), "a wide piece beside a small one");
+        assert_eq!((a_mem, b_mem), (1, 2));
+        let (c, _) = take(&mut pool, 20 << 10, true, 0, 3).unwrap();
+        assert_eq!(c.block(), a.block(), "small pieces share their block");
+        let (d, _) = take(&mut pool, 128 << 10, false, 0, 4).unwrap();
+        assert_eq!(d.block(), b.block(), "wide pieces share theirs");
+        pool.give(a, 0);
+        pool.give(c, 0);
+        pool.reclaim(REST + 1, 8, true);
+        let (e, _) = take(&mut pool, 64 << 10, false, REST + 1, 5).unwrap();
+        assert_eq!(e.block(), a.block(), "the emptied block takes a wide piece");
+        let (f, _) = take(&mut pool, 20 << 10, true, REST + 1, 6).unwrap();
+        assert!(f.block() != a.block() && f.block() != b.block(), "and is wide now");
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
