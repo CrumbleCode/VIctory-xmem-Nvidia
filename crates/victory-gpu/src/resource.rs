@@ -1748,7 +1748,7 @@ pub(crate) fn host_made<'a>(
 #[cfg(any(windows, test))]
 fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     const MAX_FLOOR: u64 = 2 << 30;
-    match vram_budget {
+    match vram_budget.filter(|&budget| budget > 0) {
         Some(budget) => MAX_FLOOR.min(budget / 4),
         None => MAX_FLOOR,
     }
@@ -1773,7 +1773,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     match memory {
         // What is kept for the render targets a world makes in its first
         // frame ([`targets_room_kept`]) counts as used.
-        Some([budget, used, ..]) => {
+        Some([budget, used, ..]) if budget > 0 => {
             let pool_room = crate::pool::texture_room();
             let kept = targets_room_kept(Some(budget));
             let under_most = used < budget / 100 * room_cap_percent();
@@ -1781,7 +1781,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             room_said(budget, used, filled, pool_room, kept, under_most, under_line);
             under_most && under_line
         }
-        None => filled < WITHOUT_BUDGET,
+        // A successful DXGI query can still report a zero budget. Treat
+        // that like no usable budget, not as a card with no available VRAM.
+        _ => filled < WITHOUT_BUDGET,
     }
 }
 
@@ -5536,6 +5538,7 @@ float4 lit() : SV_Target { return 1.0; }
     fn texture_floor_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;
         assert_eq!(texture_floor_bytes(None), 2 * GIB);
+        assert_eq!(texture_floor_bytes(Some(0)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(4 * GIB)), GIB);
         assert_eq!(texture_floor_bytes(Some(6 * GIB)), 6 * GIB / 4);
         assert_eq!(texture_floor_bytes(Some(8 * GIB)), 2 * GIB);
