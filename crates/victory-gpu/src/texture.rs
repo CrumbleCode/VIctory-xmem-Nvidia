@@ -966,6 +966,35 @@ impl GpuWritten {
             .fetch_or(written, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The first mip from which every layer has a submitted write, or
+    /// `levels` when no mip is wholly submitted.
+    fn submitted_whole_from(&self) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let submitted = self.submitted.load(Relaxed);
+        let mut from = self.levels;
+        while from > 0
+            && (0..self.layers).all(|a| submitted & (1 << (a * self.levels + from - 1)) != 0)
+        {
+            from -= 1;
+        }
+        from
+    }
+
+    /// Whether a title-memory upload is still needed from `first` on.
+    /// Recorded writes are an early hint, but a complete recorded copy may
+    /// still belong to a list that is never submitted. Only submitted writes
+    /// may suppress the upload once the recorded mask is complete.
+    fn leaves_title_levels(&self, first: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.recorded.load(Relaxed) == 0 {
+            return false;
+        }
+        if self.whole_from.load(Relaxed) > first {
+            return true;
+        }
+        self.submitted_whole_from() > first
+    }
+
     /// Of the `count` subresources from `first` on, those that copies and
     /// resolves of submitted lists wrote: a bit each, the first one's bit 0.
     fn submitted_of(&self, first: u32, count: usize) -> u64 {
@@ -990,12 +1019,11 @@ fn low_bits(count: usize) -> u64 {
 /// `crate::external::output_written`), and not of a host copy made in place
 /// of the one copied into: those are left alone whole, as before.
 fn title_levels_left(resource: This, first: u32) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
     crate::resource::made_copy(resource).is_some_and(|copy| {
         let written = &copy.gpu_written;
         // (The upload begins at the host copy's first level at least.)
         let first = first.saturating_sub(copy.base).min(written.levels - 1);
-        written.recorded.load(Relaxed) != 0 && written.whole_from.load(Relaxed) > first
+        written.leaves_title_levels(first)
     })
 }
 
@@ -2382,6 +2410,19 @@ mod gpu_written_tests {
         written.submit(of_the_list);
         assert_eq!(written.submitted_of(0, 9), low_bits(9));
         assert!((0..9).all(|i| !part_sent(i, u32::MAX, low_bits(9))));
+    }
+
+    /// A complete recorded copy that is never submitted must not hide
+    /// the title upload. Once submitted, it may safely do so.
+    #[test]
+    fn an_unsubmitted_whole_copy_does_not_hide_the_title_upload() {
+        let written = texture(9, 1);
+        let mask = written.record(None);
+        assert_eq!(mask, low_bits(9));
+        assert_eq!(written.whole_from.load(Relaxed), 0);
+        assert!(written.leaves_title_levels(0), "recorded is not submitted");
+        written.submit(mask);
+        assert!(!written.leaves_title_levels(0), "all levels are submitted");
     }
 
     /// A texture streamed bigger (twelve levels): the title reads the three
