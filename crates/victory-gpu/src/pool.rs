@@ -1005,11 +1005,14 @@ fn texture_blocks_most() -> u64 {
     })
 }
 
-/// Whether small textures lie at multiples of 4 KiB in their blocks
-/// (`VICTORY_POOL_SMALL=1`, or its `VICTORY_AB` switch; off: every texture at
-/// a multiple of 64 KiB). Host-side only: not part of the pipelines' key.
+/// Whether small textures lie at multiples of 4 KiB in their blocks: by
+/// default on NVIDIA, elsewhere with `VICTORY_POOL_SMALL=1` (`=0` turns it off;
+/// or its `VICTORY_AB` switch; off: every texture at a multiple of 64 KiB).
+/// Host-side only: not part of the pipelines' key. On NVIDIA (RTX 4070, 615)
+/// the replays gave about 1 GB more room and a half to three quarters fewer
+/// slots shown neutral, at the same frame rate.
 ///
-/// Off since upstream took it out after two device losses (AMD, 2026-11-25):
+/// Off elsewhere since upstream took it out after two device losses (AMD, 2026-11-25):
 /// both in a block-compressed 256x256 texture at a 4 KiB multiple that is no
 /// 64 KiB one, never used before, read the moment its slot was made. SandBar
 /// f590af8b found on an RTX 4070 Ti SUPER that a small texture in the same
@@ -1021,7 +1024,10 @@ fn small_placement() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_POOL_SMALL") {
+        Some(v) => v == "1",
+        None => crate::host::host().is_some_and(|h| h.nvidia()),
+    })
 }
 
 /// Whether the textures at multiples of 4 KiB are cut from blocks that hold
