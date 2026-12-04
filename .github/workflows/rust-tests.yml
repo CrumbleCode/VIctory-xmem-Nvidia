@@ -1,4 +1,4 @@
-name: Rust victory-hle tests
+name: Rust victory-hle and victory-shader tests
 
 on:
   push:
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   victory-hle:
-    name: cargo test -p victory-hle
+    name: cargo test -p victory-hle -p victory-shader
     runs-on: windows-latest
     steps:
       - name: Check out repository
@@ -39,4 +39,4 @@ jobs:
           cache-on-failure: true
 
       - name: Run victory-hle tests
-        run: cargo test --locked -p victory-hle
+        run: cargo test --locked -p victory-hle -p victory-shader
