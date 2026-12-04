@@ -52,3 +52,6 @@ jobs:
 
       - name: Test VRAM-scaled render-target reserve
         run: cargo test --locked -p victory-gpu render_target_reserve_scales_with_local_vram
+
+      - name: Test unified-memory budget on NVIDIA
+        run: cargo test --locked -p victory-gpu nvidia_card_keep_default_scales_with_reachable_vram
