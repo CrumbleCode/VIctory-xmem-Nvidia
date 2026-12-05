@@ -2337,6 +2337,82 @@ fn block_fates(
     (fate, back)
 }
 
+/// A test of [`crate::pool::shrink_on`] (`VICTORY_TEST_HOLD_MB=<MB>`, off; `VICTORY_TEST_HOLD_S=<s>`, 60;
+/// `VICTORY_TEST_HOLD_FOR_S=<s>`, to the end): so many seconds after the tape's world is there, a buffer of so
+/// many MB in the card's memory is made, and given back so many seconds later, as the driver's own use grew by
+/// 512 MB in one step in some replays. Given back before the game closes, as a 512 MB hold held to the end left
+/// the driver timing out at the exit once. For measurements only.
+#[cfg(windows)]
+fn test_hold() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::{AtomicU8, AtomicUsize};
+    // 0 not asked yet or waiting, 1 held, 2 done (given back, never asked, or not made).
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    static HELD: AtomicUsize = AtomicUsize::new(0);
+    static ASKED: std::sync::OnceLock<Option<(u64, u64, Option<u64>)>> = std::sync::OnceLock::new();
+    let state = STATE.load(Relaxed);
+    if state == 2 {
+        return;
+    }
+    let Some((mb, after, hold_for)) = *ASKED.get_or_init(|| {
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        number("VICTORY_TEST_HOLD_MB")
+            .filter(|&mb| mb > 0)
+            .map(|mb| (mb, number("VICTORY_TEST_HOLD_S").unwrap_or(60), number("VICTORY_TEST_HOLD_FOR_S")))
+    }) else {
+        STATE.store(2, Relaxed);
+        return;
+    };
+    let world = crate::frame::scripted_world().map(|d| d.as_secs());
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::*;
+    if state == 1 {
+        let Some(hold_for) = hold_for else { return };
+        if !world.is_some_and(|s| s >= after + hold_for) {
+            return;
+        }
+        STATE.store(2, Relaxed);
+        let raw = HELD.swap(0, Relaxed);
+        if raw != 0 {
+            // SAFETY: `raw` is the one reference `into_raw` gave below, taken back once (the swap leaves 0).
+            drop(unsafe { ID3D12Resource::from_raw(raw as *mut std::ffi::c_void) });
+            tracing::warn!(mb, after_s = after + hold_for, "VICTORY_TEST_HOLD_MB: the held buffer given back (a test)");
+        }
+        return;
+    }
+    if !world.is_some_and(|s| s >= after) {
+        return;
+    }
+    STATE.store(2, Relaxed);
+    let Some(host) = crate::host::host() else { return };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: mb << 20,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a buffer; it is never used, and held until given back above.
+    let made = unsafe {
+        host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+    };
+    match (made, buffer) {
+        (Ok(()), Some(buffer)) => {
+            HELD.store(buffer.into_raw() as usize, Relaxed);
+            STATE.store(1, Relaxed);
+            tracing::warn!(mb, after_s = after, hold_for_s = ?hold_for, "VICTORY_TEST_HOLD_MB: a buffer of the card's memory held (a test)");
+        }
+        (Err(e), _) => tracing::warn!(error = %e, mb, "VICTORY_TEST_HOLD_MB: no buffer"),
+        (Ok(()), None) => tracing::warn!(mb, "VICTORY_TEST_HOLD_MB: no buffer"),
+    }
+}
+
 /// Whether textures still in use are moved out of the texture blocks the sweep waits out
 /// (`VICTORY_POOL_MOVE=1`, off by default), and how many MiB a second (`VICTORY_POOL_MOVE_MB`, 128).
 /// After crbns/victory-tapin's `drain_moves` (r30-r35), reimplemented on this tree's sweep.
@@ -2539,6 +2615,9 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    test_hold();
+    // `VICTORY_POOL_SHRINK=1`: blocks past the most now, to be given back.
+    let past_most = crate::pool::shrink_tick(memory);
     let (blocks, going) = crate::pool::texture_blocks();
     let open = room(memory);
     let keep = match memory {
@@ -2654,7 +2733,7 @@ pub(crate) fn let_go_idle() {
                 *sum += piece.bytes();
             }
         }
-        let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back);
+        let (fate, mut back) = block_fates(&blocks, &idle_in, keep.back.max(past_most * crate::pool::BLOCK));
         emptied = fate.iter().filter(|&&f| f == Fate::Emptied).count() as u64;
         let draining: Vec<usize> = (0..blocks.len())
             .filter(|&block| fate[block] != Fate::Kept)
@@ -2702,7 +2781,8 @@ pub(crate) fn let_go_idle() {
         }
         // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
         // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
-        if pool_move_on() {
+        // `VICTORY_POOL_SHRINK=1` does the same while there are blocks past the most now.
+        if pool_move_on() || past_most > 0 {
             let waited: Vec<usize> = (0..blocks.len()).filter(|&b| fate[b] == Fate::WaitedOut).collect();
             if !waited.is_empty() {
                 move_out(&waited, &all);

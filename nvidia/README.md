@@ -337,6 +337,31 @@ higher in a third, no block came back in any, and more slots stayed neutral
 at the end (open world 47,000 against 85,000, prison 74,000 against
 85,000-89,000). Off by default.
 
+### Fewer blocks while the card is past its budget (`VICTORY_POOL_SHRINK=1`, off)
+
+In some prison replays the driver's own use of the card grew by about 512 MB in
+one step (cause not found; it is inside the driver). The pool keeps its 24
+blocks, so the card was then past its budget and the frame rate fell to 3 fps.
+With `VICTORY_POOL_SHRINK=1` the pool's most blocks come down when the card has
+been past 99 % of its budget for 5 s (to 97 %, again every 5 s, at most half),
+blocks past that are emptied and given back, and one block a minute comes back
+after 60 s under 95 %.
+
+A test switch makes that step on purpose: `VICTORY_TEST_HOLD_MB=<MB>` holds a
+buffer of the card's memory `VICTORY_TEST_HOLD_S` seconds (60) after the world
+is there, and `VICTORY_TEST_HOLD_FOR_S` seconds later gives it back (without
+it: held to the end).
+
+Measured on the prison tape (2026-12-05, RTX 4070, driver 615.71.09):
+512 MB held to the end without the switch dropped to 4.2 and 2.5 fps for
+about 10 s, then ran at about 20, and left the driver timing out at the game's
+exit (a reboot was needed). 256 and 384 MB, given back after 45 s, with the
+switch off and on: no drop at all (17-20 fps while held, as before it), the
+card's use as `nvidia-smi` counts it stopped at about 11.7 GiB, the switch
+never acted, no block went back, the kernel log stayed clean. So the switch is
+not shown to help; it stays off until a replay with the driver's real step
+runs with it.
+
 ### Tiny copies instead of grey (`VICTORY_NO_NEUTRAL=1`, opt-in)
 
 The neutral texture is grey 0x80, which lit surfaces turn white: grey faces,
@@ -547,6 +572,8 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_POOL_SMALL=0` | Every texture at a multiple of 64 KiB in the pool. Default on NVIDIA (`=1` elsewhere): textures whose top level is 64 KiB at most lie at multiples of 4 KiB, where that takes less (about 1 GB less in the replays; see "Small textures at 4 KiB") |
 | `VICTORY_POOL_SMALL_APART=0` | With small textures at 4 KiB: small textures share blocks with the others (default: blocks of their own) |
 | `VICTORY_POOL_FULLEST=1` | A texture is cut from the fullest block of its kind with room, not the first one (off: measured no gain; see "The fullest block first") |
+| `VICTORY_POOL_SHRINK=1` | The pool's most blocks come down while the card is past 99 % of its budget, and blocks past them go back (off: not shown to help; see "Fewer blocks while the card is past its budget") |
+| `VICTORY_TEST_HOLD_MB=<MB>` | A test: so many MB of the card's memory held from `VICTORY_TEST_HOLD_S` (60) seconds after the world is there, given back after `VICTORY_TEST_HOLD_FOR_S` seconds (without it: held to the end; 512 MB held to the end once left the driver timing out at the exit) |
 | `VICTORY_HELD_NEUTRAL=0` | A texture slot held back for want of room on the card shows what it showed (default: the neutral texture, so decals are not drawn black meanwhile) |
 | `VICTORY_NO_NEUTRAL=1` | A slot that shows the neutral texture shows a tiny copy of its own texture instead (its level of at most 16 texels a side, detiled on the CPU, copied to the card), from a frame later until the texture itself is shown (off by default; after Darner's `noneutral.rs`; see "Tiny copies instead of grey") |
 | `VICTORY_NN_TRACE=<n>` | With `VICTORY_NO_NEUTRAL=1`: the log tells every change of what up to `n` slots show (neutral, tiny copy, the texture itself) |
