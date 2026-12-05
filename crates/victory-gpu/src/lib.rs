@@ -64,6 +64,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod guard;
 #[cfg(windows)]
+pub mod host_rt;
+#[cfg(windows)]
 pub mod rt_report;
 #[cfg(windows)]
 mod pool;

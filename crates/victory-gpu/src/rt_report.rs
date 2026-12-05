@@ -1,7 +1,7 @@
 //! What the title asks of the console's ray-tracing structure builder
 //! (`XboxBvhBuilder.dll`), counted (`VICTORY_HOST_RT=report`, off by
-//! default): the first step towards host ray-tracing structures, which
-//! changes nothing. Every call still goes to the DLL; the four imports the
+//! default; `=1` counts as well, see [`crate::host_rt`]): the first step
+//! towards host ray-tracing structures, which changes nothing. Every call still goes to the DLL; the four imports the
 //! title calls it by are bound to wrappers (`victory_hle::modules::bvh`) that
 //! hand what the call names to this module first.
 //!
@@ -50,28 +50,53 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
-/// `VICTORY_HOST_RT`: `report` counts; unset, empty or `0` off.
-pub fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse(std::env::var("VICTORY_HOST_RT").ok().as_deref());
-        if on {
-            tracing::info!("host ray tracing: the builder's calls counted, all still the DLL's (VICTORY_HOST_RT=report)");
+/// `VICTORY_HOST_RT`: unset, empty or `0` off; `report` counts; `1` counts
+/// and has the host build bottom levels as well ([`crate::host_rt`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Report,
+    Build,
+}
+
+fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mut m = parse(std::env::var("VICTORY_HOST_RT").ok().as_deref());
+        if m == Mode::Build && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+            tracing::warn!("host ray tracing: VICTORY_HOST_RT=1 is not for runs with VICTORY_BVH_BUILDER=1; only counting");
+            m = Mode::Report;
         }
-        on
+        match m {
+            Mode::Off => {}
+            Mode::Report => tracing::info!("host ray tracing: the builder's calls counted, all still the DLL's (VICTORY_HOST_RT=report)"),
+            Mode::Build => tracing::info!("host ray tracing: the builder's calls counted, all still the DLL's, and the bottom levels built by the host as well (VICTORY_HOST_RT=1)"),
+        }
+        m
     })
 }
 
-fn parse(spec: Option<&str>) -> bool {
+/// Whether the builder's calls are counted (`report` or `1`).
+pub fn on() -> bool {
+    mode() != Mode::Off
+}
+
+/// Whether the host builds bottom levels as well (`1`).
+pub fn builds() -> bool {
+    mode() == Mode::Build
+}
+
+fn parse(spec: Option<&str>) -> Mode {
     match spec.map(str::trim) {
-        None | Some("") | Some("0") => false,
-        Some("report") => true,
+        None | Some("") | Some("0") => Mode::Off,
+        Some("report") => Mode::Report,
+        Some("1") => Mode::Build,
         Some(other) => {
             tracing::warn!(
                 spec = other,
-                "host ray tracing: VICTORY_HOST_RT is not report or 0 (only counting so far); off"
+                "host ray tracing: VICTORY_HOST_RT is not 0, report or 1; off"
             );
-            false
+            Mode::Off
         }
     }
 }
@@ -80,16 +105,16 @@ fn parse(spec: Option<&str>) -> bool {
 /// pointer): a top level, its build flags (the title's bits above D3D12's
 /// dropped), its count, and the title address of its descriptions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Header {
-    top: bool,
-    flags: u32,
-    count: u32,
-    descs: u64,
+pub(crate) struct Header {
+    pub(crate) top: bool,
+    pub(crate) flags: u32,
+    pub(crate) count: u32,
+    pub(crate) descs: u64,
 }
 
 /// Why a structure would not be built by the host from its description.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Refusal {
+pub(crate) enum Refusal {
     Unreadable,
     Layout,
     Procedural,
@@ -99,13 +124,13 @@ enum Refusal {
 }
 
 /// Title memory the title gave the builder: read as it is, `None` at 0.
-fn read<T: Copy>(at: u64) -> Option<T> {
+pub(crate) fn read<T: Copy>(at: u64) -> Option<T> {
     // SAFETY: an address the title passed to the builder, of descriptions it
     // has just written for the call (as the DLL reads them).
     (at != 0).then(|| unsafe { (at as *const T).read_unaligned() })
 }
 
-fn header(at: u64) -> Result<Header, Refusal> {
+pub(crate) fn header(at: u64) -> Result<Header, Refusal> {
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) = (
         read::<u32>(at),
         read::<u32>(at + 4),
@@ -127,7 +152,7 @@ fn header(at: u64) -> Result<Header, Refusal> {
 }
 
 /// The bytes of one component of a vertex format the host builds from.
-fn component(format: u32) -> Option<u64> {
+pub(crate) fn component(format: u32) -> Option<u64> {
     match format {
         6 | 16 | 24 => Some(4),
         10 | 34 | 13 | 37 | 11 | 35 => Some(2),
@@ -140,17 +165,23 @@ fn component(format: u32) -> Option<u64> {
 /// format, vertex format, index count, vertex count, index buffer, vertex
 /// buffer, stride), as the title gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Geometry {
-    flags: u32,
-    transform: bool,
-    index_format: u32,
-    vertex_format: u32,
-    indices: u32,
-    vertices: u32,
-    stride: u64,
+pub(crate) struct Geometry {
+    pub(crate) flags: u32,
+    pub(crate) transform: bool,
+    pub(crate) index_format: u32,
+    pub(crate) vertex_format: u32,
+    pub(crate) indices: u32,
+    pub(crate) vertices: u32,
+    pub(crate) stride: u64,
 }
 
-fn geometry(g: u64) -> Result<Geometry, Refusal> {
+/// The title addresses of a geometry's transform, index buffer and vertex
+/// buffer (0 for none).
+pub(crate) fn buffers(g: u64) -> Option<[u64; 3]> {
+    Some([read::<u64>(g + 8)?, read::<u64>(g + 32)?, read::<u64>(g + 40)?])
+}
+
+pub(crate) fn geometry(g: u64) -> Result<Geometry, Refusal> {
     let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
     let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
     if r(g)? != 0 {
@@ -171,7 +202,7 @@ fn geometry(g: u64) -> Result<Geometry, Refusal> {
 
 /// The geometry as the host would build it; no buffer is named (a prebuild
 /// looks only at whether an address is null: `present` stands in).
-fn host_geometry(g: &Geometry, present: u64) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Refusal> {
+pub(crate) fn host_geometry(g: &Geometry, present: u64) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Refusal> {
     let comp = component(g.vertex_format).ok_or(Refusal::VertexFormat)?;
     if g.vertices > 0 && g.stride % comp != 0 {
         return Err(Refusal::Alignment);
@@ -217,7 +248,7 @@ fn triangles(g: &Geometry) -> u64 {
 }
 
 /// Geometries of one bottom level read at most.
-const MOST_GEOMETRIES: u32 = 1 << 16;
+pub(crate) const MOST_GEOMETRIES: u32 = 1 << 16;
 
 /// The host device's sizes (result, scratch, update scratch) of the inputs
 /// at `inputs`, as it would build them; `Err` for what it would not build
@@ -276,11 +307,11 @@ fn host_sizes(inputs: u64, seen: Option<&mut Stats>) -> Result<Option<[u64; 3]>,
 }
 
 /// What stands for an address in a prebuild: not null, never read.
-const PRESENT: u64 = 0x1_0000;
+pub(crate) const PRESENT: u64 = 0x1_0000;
 
 /// The host device as `ID3D12Device5`, when it builds ray-tracing
 /// structures (tier 1.0 or above; said once).
-fn device() -> Option<ID3D12Device5> {
+pub(crate) fn device() -> Option<ID3D12Device5> {
     static TIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let device = crate::host::host()?.device.cast::<ID3D12Device5>().ok()?;
     let ready = *TIER.get_or_init(|| {
@@ -882,11 +913,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn report_is_the_only_mode() {
-        assert!(!parse(None));
-        assert!(!parse(Some("0")));
-        assert!(parse(Some(" report ")));
-        assert!(!parse(Some("1")));
+    fn mode_is_off_unless_report_or_1() {
+        assert_eq!(parse(None), Mode::Off);
+        assert_eq!(parse(Some("0")), Mode::Off);
+        assert_eq!(parse(Some(" report ")), Mode::Report);
+        assert_eq!(parse(Some("1")), Mode::Build);
+        assert_eq!(parse(Some("yes")), Mode::Off);
     }
 
     #[test]

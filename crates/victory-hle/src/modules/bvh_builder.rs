@@ -1,9 +1,10 @@
 //! The title's four calls into the console's ray-tracing structure builder
 //! (`XboxBvhBuilder.dll`: prebuild sizes, build, rehydrate, copy), bound to
 //! wrappers that tell `victory_gpu::rt_report` what each call names and
-//! then call the DLL as the title would (`VICTORY_HOST_RT=report`; else the
-//! imports are bound to the DLL as before). Nothing the DLL is given or
-//! answers changes.
+//! then call the DLL as the title would (`VICTORY_HOST_RT=report` or `1`,
+//! which has the host build bottom levels as well, `victory_gpu::host_rt`;
+//! else the imports are bound to the DLL as before). Nothing the DLL is
+//! given or answers changes.
 //!
 //! The four are methods of the builder's class (`this` first). Every
 //! argument is passed on as the register or stack word it came in as; the
@@ -64,6 +65,7 @@ extern "system" fn build(this: usize, list: usize, count: usize, descs: usize) -
     victory_gpu::rt_report::built(count as u32, descs as u64, &|inputs| {
         console_sizes(this, inputs)
     });
+    victory_gpu::host_rt::seen(list, count as u32, descs as u64, false);
     original4(BUILD)(this, list, count, descs)
 }
 
@@ -77,6 +79,7 @@ extern "system" fn rehydrate(
     victory_gpu::rt_report::rehydrated(count as u32, descs as u64, &|inputs| {
         console_sizes(this, inputs)
     });
+    victory_gpu::host_rt::seen(list, count as u32, descs as u64, true);
     original5(REHYDRATE)(this, list, count, descs, cpu)
 }
 
