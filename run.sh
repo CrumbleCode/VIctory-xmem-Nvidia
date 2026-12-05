@@ -2,11 +2,11 @@
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 mode=$1; shift
 case "$mode" in
-  shaders|warm|play) ;;
+  shaders|warm|play|upscaler-check) ;;
   doctor) exec "$root/tools/doctor.sh" "$@";;
-  *) echo "usage: run.sh doctor|shaders|warm|play [VAR=value...]"; exit 1;;
+  *) echo "usage: run.sh doctor|shaders|warm|upscaler-check|play [VAR=value...]"; exit 1;;
 esac
-if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
+if [ "$mode" != upscaler-check ] && [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
 if [ -z "${EXE:-}" ]; then
   if [ -f "$root/target/x86_64-pc-windows-msvc/release/victory.exe" ]; then
     exe="$root/target/x86_64-pc-windows-msvc/release/victory.exe"
@@ -85,6 +85,12 @@ if [ "${VICTORY_UM_LAYER_DISABLE:-0}" = 1 ] && [ -n "${VK_INSTANCE_LAYERS:-}" ];
   VK_INSTANCE_LAYERS=$(echo "$VK_INSTANCE_LAYERS" | tr ':' '\n' | grep -v '^VK_LAYER_VICTORY_unified_memory$' | paste -sd:)
   if [ -n "$VK_INSTANCE_LAYERS" ]; then export VK_INSTANCE_LAYERS; else unset VK_INSTANCE_LAYERS; fi
 fi
+# Streamline frame generation needs the line of submissions, so THIN is on
+# only when frame generation is asked for; nothing else on NVIDIA changes.
+# A user can still pass VICTORY_THIN=0 or 1 explicitly.
+if [ "${VICTORY_GPU:-}" = nvidia ] && [ "${VICTORY_FRAMEGEN:-}" = 1 ] && [ -z "${VICTORY_THIN:-}" ]; then
+  export VICTORY_THIN=1
+fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
@@ -136,6 +142,8 @@ case "$mode" in
   warm) args=(warm --used); if [ "${WARM_AGAIN:-0}" = 1 ]; then args+=(--again); fi
     if [ -n "${WARM_LIMIT:-}" ]; then args+=(--limit "$WARM_LIMIT"); fi;;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
+  upscaler-check) args=(upscaler-check --device --output "${VICTORY_OUTPUT:-2560x1440}")
+    if [ "${CHECK_PRESENT:-1}" = 1 ]; then args+=(--present); fi;;
 esac
 exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"

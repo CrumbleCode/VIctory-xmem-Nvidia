@@ -5,7 +5,7 @@
 //! ([`Flight`]); ours that have to see their result are waited for
 //! ([`Host::execute`]).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
@@ -869,10 +869,13 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        let queue: ID3D12CommandQueue = match crate::streamline::device_made(&device) {
+            Some(queue) => queue,
+            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?,
+        };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -927,6 +930,18 @@ impl Host {
     /// some pipelines every run: its cache data does not keep them).
     pub(crate) fn nvidia(&self) -> bool {
         self.adapter_id()[..4] == 0x10de_u32.to_le_bytes()
+    }
+
+    pub(crate) fn adapter(&self) -> Option<IDXGIAdapter3> {
+        self.adapter.clone()
+    }
+
+    pub(crate) fn adapter_name(&self) -> Option<String> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain query on the adapter.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(String::from_utf16_lossy(&desc.Description[..end]))
     }
 
     /// The driver's version, as the system counts it (0: not known).
@@ -1227,6 +1242,12 @@ pub(crate) struct HostList {
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
+    /// The DLSS upscaling (`crate::streamline`) recorded at this list's place.
+    pub(crate) upscale: AtomicU64,
+    /// The colour-without-interface copy (`crate::streamline`) recorded here.
+    pub(crate) hudless: AtomicU64,
+    /// Frame generation's input snapshots, kept until this recording is reset.
+    pub(crate) fg_snapshots: Mutex<Vec<std::sync::Arc<crate::streamline::FgSnapshot>>>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3613,6 +3634,9 @@ impl Host {
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
+                upscale: AtomicU64::new(0),
+                hudless: AtomicU64::new(0),
+                fg_snapshots: Mutex::default(),
             })
         }
     }
@@ -3867,6 +3891,31 @@ impl Host {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         let _ = self.submit(runs, &[], false);
+    }
+
+    pub(crate) fn queue(&self) -> ID3D12CommandQueue {
+        self.queue.clone()
+    }
+
+    pub(crate) fn execute_sync_internal(&self, list: &HostList) {
+        let _ = self.submit(&[list], &[], false);
+    }
+
+    pub(crate) fn execute_unwaited(
+        &self,
+        list: &HostList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
+            if let Err(e) = self.queue.Signal(fence, value) {
+                fail(format_args!("combined SR: queue Signal({value}) failed after submission: {e}"));
+            }
+            Ok(())
+        }
     }
 
     /// A queue's submission with [`Flight`]: the host lists `lists`, taken
@@ -4616,6 +4665,33 @@ impl Host {
 }
 
 impl HostList {
+    /// The DLSS upscaling recorded here (`crate::streamline`).
+    pub(crate) fn mark_upscale(&self, id: u64) {
+        self.upscale.store(id, Ordering::Relaxed);
+    }
+
+    /// The DLSS upscaling recorded here, once.
+    pub(crate) fn take_upscale(&self) -> u64 {
+        self.upscale.swap(0, Ordering::Relaxed)
+    }
+
+    /// A frame generation input snapshot held until this list is reset.
+    pub(crate) fn keep_fg_snapshot(&self, snapshot: std::sync::Arc<crate::streamline::FgSnapshot>) {
+        self.fg_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(snapshot);
+    }
+
+    /// The colour-without-interface copy recorded here (`crate::streamline`).
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         // Planes noted late by a use no draw or dispatch followed: their
@@ -7066,7 +7142,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -7076,7 +7152,7 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+pub(crate) const BUFFERS: u32 = 2;
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
@@ -7868,8 +7944,18 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // Frame generation sees the depth and motion vectors of the
+            // upscaling submitted before this present, and tags the textures
+            // this frame shows: the line of submissions must be on.
+            let planes_for_fg = crate::streamline::Planes {
+                base: (texture, state_u32),
+                overlay,
+                size: [width, height],
+            };
+            let presenting = crate::streamline::present_begins(frame, planes_for_fg, false);
             let mut showing = crate::timeline::span("the host's Present");
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -7883,6 +7969,68 @@ impl Host {
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
+        }
+    }
+
+    pub(crate) fn drop_presenter(&self) {
+        settle_now(WHY_SYNC);
+        *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn present_counts(&self) -> Option<(u32, Option<(u32, u32)>)> {
+        let p = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = p.as_ref()?;
+        // SAFETY: plain queries on our live swap chain.
+        unsafe {
+            let last = p.swap_chain.GetLastPresentCount().ok()?;
+            let mut stats = DXGI_FRAME_STATISTICS::default();
+            let frame = p.swap_chain
+                .GetFrameStatistics(&mut stats)
+                .ok()
+                .map(|()| (stats.PresentCount, stats.PresentRefreshCount));
+            Some((last, frame))
+        }
+    }
+
+    pub(crate) fn present_window_focused(&self) -> Option<bool> {
+        let p = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let hwnd = p.as_ref()?.hwnd;
+        // SAFETY: a plain query.
+        Some(unsafe { GetForegroundWindow() } == hwnd)
+    }
+
+    pub(crate) fn foreground_owner(&self) -> String {
+        let ours = self
+            .presenter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p.hwnd);
+        // SAFETY: plain queries; the buffer outlives the call.
+        unsafe {
+            let front = GetForegroundWindow();
+            let mut pid = 0;
+            GetWindowThreadProcessId(front, Some(&mut pid));
+            let mut class = [0u16; 128];
+            let n = GetClassNameW(front, &mut class).max(0) as usize;
+            format!(
+                "foreground={front:?} pid={pid} class={} ours={ours:?} our_pid={}",
+                String::from_utf16_lossy(&class[..n]),
+                std::process::id()
+            )
+        }
+    }
+
+    pub(crate) fn focus_present_window(&self) -> Option<bool> {
+        let p = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let hwnd = p.as_ref()?.hwnd;
+        // SAFETY: plain calls on our own live window.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+            Some(GetForegroundWindow() == hwnd)
         }
     }
 
@@ -7913,9 +8061,26 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // DLSS Frame Generation presents to Streamline's proxy of the
+            // swap chain: make it through the proxy factory and queue when
+            // frame generation is ready (otherwise as before).
+            let (factory, queue, proxied) = match crate::streamline::swap_chain_factory(&factory) {
+                Some((proxy, queue)) => (proxy, queue, true),
+                None => (factory, self.queue.clone(), false),
+            };
+            let made = factory
+                .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                .and_then(|chain| chain.cast::<IDXGISwapChain3>());
+            let swap_chain = match made {
+                Ok(chain) => {
+                    crate::streamline::swap_chain_made(proxied, None);
+                    chain
+                }
+                Err(e) => {
+                    crate::streamline::swap_chain_made(false, Some(&e));
+                    return Err(e);
+                }
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
