@@ -233,6 +233,11 @@ unsafe impl Sync for Um {}
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of title memory pools in the card's memory now.
+pub(crate) fn live_card_bytes() -> u64 {
+    LIVE_VRAM.load(Ordering::Relaxed)
+}
+
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 

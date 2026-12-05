@@ -1669,7 +1669,8 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            if fit.is_none() {
+            // (One the card guard holds back waits: it is asked for again.)
+            if fit.is_none() && !crate::guard::take_waiting() {
                 r.host.refused.store(true, Relaxed);
             }
             return None;
@@ -2615,6 +2616,7 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    crate::guard::look(memory);
     test_hold();
     // `VICTORY_POOL_SHRINK=1`: blocks past the most now, to be given back.
     let past_most = crate::pool::shrink_tick(memory);
@@ -2636,6 +2638,8 @@ pub(crate) fn let_go_idle() {
                 .filter(|b| !b.draining)
                 .map(|b| crate::pool::BLOCK.saturating_sub(b.staying()))
                 .sum();
+            // Near the card guard's target (`VICTORY_CARD_GUARD=1`) idle copies go as past 92 %.
+            let used = if crate::guard::near(budget, used) { used.max(budget / 100 * 92) } else { used };
             crate::host::vram_plan(budget, used, targets_room_kept(), coming_back, free, open)
         }
         None => {
@@ -3221,6 +3225,11 @@ fn host_texture_in(
         return Some(t);
     }
     if !grow {
+        return None;
+    }
+    // A texture the title fills that is no piece of a block: it waits while
+    // the card guard says the card is past its target (`VICTORY_CARD_GUARD=1`).
+    if fills(desc) && !crate::guard::may_make_own() {
         return None;
     }
     let mut texture: Option<ID3D12Resource> = None;

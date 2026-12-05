@@ -1314,6 +1314,19 @@ fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     heap
 }
 
+/// A new block of textures, unless the card guard (`VICTORY_CARD_GUARD=1`)
+/// says it would take the card past its target ([`crate::guard::may_grow`]).
+fn guarded_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    if !crate::guard::may_grow(BLOCK, crate::guard::BLOCK) {
+        return None;
+    }
+    let block = texture_block(device);
+    if block.is_some() {
+        crate::guard::grew(BLOCK);
+    }
+    block
+}
+
 pub(crate) unsafe fn texture_with_growth(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
@@ -1370,7 +1383,7 @@ pub(crate) unsafe fn texture_with_growth(
         Ripe::now(),
         grow,
         &mut dropped,
-        || texture_block(device),
+        || guarded_block(device),
         )
     };
     let mut small_bytes = 0;
@@ -1394,7 +1407,7 @@ pub(crate) unsafe fn texture_with_growth(
             Ripe::now(),
             grow,
             &mut dropped,
-            || texture_block(device),
+            || guarded_block(device),
         );
     }
     for old in dropped {
