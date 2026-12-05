@@ -610,13 +610,40 @@ fn look_at(base: usize, len: usize) {
     let mut first = true;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(10));
-        let (low, high) = {
+        // The span the builds take, and every structure built (not
+        // rehydrated) since the start by where it lies: (start, end, top).
+        let (low, high, mut built) = {
             let s = STATS.lock().unwrap_or_else(|e| e.into_inner());
-            s.as_ref().map_or((0, 0), |s| (s.arena_low, s.arena_high))
+            s.as_ref().map_or((0, 0, Vec::new()), |s| {
+                let built: Vec<(u64, u64, bool)> = s
+                    .standing
+                    .iter()
+                    .filter(|(_, x)| !x.rehydrated)
+                    .map(|(&at, x)| (at, at + x.console.max(1), x.top))
+                    .collect();
+                (s.arena_low, s.arena_high, built)
+            })
+        };
+        built.sort_unstable();
+        // The structure that lies over [at, at + LOOK), if one does.
+        let over = |at: u64| -> Option<bool> {
+            let i = built.partition_point(|&(start, _, _)| start < at + LOOK as u64);
+            built[..i]
+                .iter()
+                .rev()
+                .take(64)
+                .find(|&&(_, end, _)| end > at)
+                .map(|&(_, _, top)| top)
         };
         let started = crate::host::now_ms();
         let mut buf = [0u8; LOOK];
-        let [mut inside, mut outside, mut changed, mut failed, mut span] = [0u64; 5];
+        // Not all 0: on a bottom level's destination, a top level's, other
+        // in the span, outside it; changed: on a destination, other in the
+        // span, outside it.
+        let [mut on_bottom, mut on_top, mut other, mut outside] = [0u64; 4];
+        let [mut changed_on, mut changed_other, mut changed_outside] = [0u64; 3];
+        let [mut failed, mut span] = [0u64; 2];
+        let mut examples = Vec::new();
         for (i, seen) in last.iter_mut().enumerate() {
             let at = base + i * BLOCK;
             let in_span = (at as u64) < high && (at + BLOCK) as u64 > low;
@@ -630,27 +657,49 @@ fn look_at(base: usize, len: usize) {
             let sum = buf.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
                 (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
             });
+            let structure = if in_span { over(at as u64) } else { None };
             if buf.iter().any(|&b| b != 0) {
-                if in_span {
-                    inside += 1;
-                } else {
-                    outside += 1;
+                match (in_span, structure) {
+                    (true, Some(false)) => on_bottom += 1,
+                    (true, Some(true)) => on_top += 1,
+                    (true, None) => {
+                        other += 1;
+                        if examples.len() < 8 {
+                            examples.push(format!("+{}k", (i * BLOCK) >> 10));
+                        }
+                    }
+                    (false, _) => outside += 1,
                 }
             }
-            changed += u64::from(!first && sum != *seen);
+            if !first && sum != *seen {
+                match (in_span, structure.is_some()) {
+                    (true, true) => changed_on += 1,
+                    (true, false) => changed_other += 1,
+                    (false, _) => changed_outside += 1,
+                }
+            }
             *seen = sum;
         }
         first = false;
+        let offset = |a: u64| a.saturating_sub(base as u64) >> 20;
         tracing::info!(
             view_mb = len >> 20,
             blocks = last.len(),
+            span_from_mb = offset(low),
+            span_to_mb = offset(high),
             span_blocks = span,
-            written_in_span = inside,
+            structures = built.len(),
+            written_on_bottom = on_bottom,
+            written_on_top = on_top,
+            written_other_in_span = other,
             written_outside = outside,
-            changed,
+            changed_on_structures = changed_on,
+            changed_other_in_span = changed_other,
+            changed_outside,
+            other_in_span = %examples.join(" "),
             unread = failed,
             ms = crate::host::now_ms() - started,
-            "host ray tracing: the structure memory's view, blocks of 64 KiB whose first 256 bytes are not all 0 (inside the span the builds take, outside it), changed since 10 s before"
+            "host ray tracing: the structure memory's view, blocks of 64 KiB whose first 256 bytes are not all 0 (on a structure built since the start, other in the span the builds take, outside it), changed since 10 s before"
         );
     }
 }
