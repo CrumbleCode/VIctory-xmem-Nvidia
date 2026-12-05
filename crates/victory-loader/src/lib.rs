@@ -35,6 +35,7 @@ pub(crate) mod publish;
 pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
+pub mod stream_budget;
 #[cfg(windows)]
 mod stacks;
 #[cfg(windows)]

@@ -78,7 +78,7 @@ unsafe extern "system" fn wrapped_slot_ensure(this: usize, size: u32, slot: usiz
     }
 }
 
-fn jump_bytes(to: usize) -> [u8; 14] {
+pub(crate) fn jump_bytes(to: usize) -> [u8; 14] {
     let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     j[6..].copy_from_slice(&(to as u64).to_le_bytes());
     j

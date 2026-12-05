@@ -302,6 +302,17 @@ pub fn run(
             unsafe { victory_loader::range_allocator::apply(image.base(), size) };
         }
     }
+    // The title's streaming budget (after larp's --stream-budget): its pool
+    // and category budgets lowered right after the pager's init. Off without
+    // VICTORY_STREAM_BUDGET_MB.
+    #[cfg(windows)]
+    if execute {
+        if let Some(asked) = victory_loader::stream_budget::asked() {
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { victory_loader::stream_budget::apply(image.base(), size, asked) };
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
