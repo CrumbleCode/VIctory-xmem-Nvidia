@@ -21,7 +21,9 @@
 //! title's own runs first (its windows and pool keep the sizes it asked for),
 //! then the budgets are lowered, on the init's thread and before any
 //! hand-out. A budget is a multiple of 64 KiB, as the title counts its use.
-//! Only lower: a value at or above the title's leaves the title's.
+//! Only lower: a value at or above the title's leaves the title's. `0`
+//! lowers nothing and only reports. Either way the title's use of the pool,
+//! its peak and its budget are logged every 10 s from then on.
 
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -39,19 +41,25 @@ const PAGER_INIT_PROLOGUE: [u8; 15] = [
     0x53, // push rbx
     0x48, 0x83, 0xec, 0x40, // sub rsp, 40h
 ];
-/// The pool budget (eight bytes) and the ten category budgets after it.
+/// The pool budget (eight bytes) and the ten category budgets after it;
+/// the pool's use, its peak (eight bytes each) and the byte set when a
+/// hand-out found no room in a job's budget.
 const POOL_BUDGET: usize = 0x9c3_e060;
+const POOL_USED: usize = 0x98d_26d8;
+const POOL_PEAK: usize = 0x75d_db98;
+const STARVED: usize = 0x98d_26d0;
 const CATEGORY_BUDGETS: usize = 0x98d_26e0;
 const CATEGORIES: usize = 10;
 
 /// `VICTORY_STREAM_BUDGET_MB`: the pool budget asked for, in bytes, a
-/// multiple of 64 KiB. `None` if unset, empty, zero or not a number (said).
+/// multiple of 64 KiB; `Some(0)` to report only. `None` if unset or not a
+/// number (said).
 pub fn asked() -> Option<u64> {
     let spec = std::env::var("VICTORY_STREAM_BUDGET_MB").ok()?;
     match spec.trim().parse::<u64>() {
-        Ok(mb) if mb > 0 => Some((mb << 20) & !0xFFFF),
+        Ok(mb) => Some((mb << 20) & !0xFFFF),
         _ => {
-            tracing::warn!(spec, "streaming budget: VICTORY_STREAM_BUDGET_MB is not a number of MB above 0; left as it is");
+            tracing::warn!(spec, "streaming budget: VICTORY_STREAM_BUDGET_MB is not a number of MB; left as it is");
             None
         }
     }
@@ -89,8 +97,37 @@ unsafe extern "system" fn wrapped_pager_init(window_size: usize, pool_size: usiz
         // SAFETY: the budgets are in the mapped image (bounds checked at
         // install); the init's thread is here and no hand-out came yet.
         unsafe { lower(BASE.load(Ordering::Relaxed), ASKED.load(Ordering::Relaxed)) };
+        let base = BASE.load(Ordering::Relaxed);
+        let _ = std::thread::Builder::new().name("stream budget report".into()).spawn(move || report(base));
     }
     ret
+}
+
+/// Every 10 s: the title's use of the pool, its peak and its budget, and
+/// whether a hand-out found no room.
+#[cfg(windows)]
+fn report(base: usize) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        // SAFETY: eight-byte and one-byte values in the mapped image
+        // (bounds checked at install), written by the title's threads; a
+        // torn read only misreports one line.
+        let (used, peak, budget, starved) = unsafe {
+            (
+                ((base + POOL_USED) as *const u64).read_volatile(),
+                ((base + POOL_PEAK) as *const u64).read_volatile(),
+                ((base + POOL_BUDGET) as *const u64).read_volatile(),
+                ((base + STARVED) as *const u8).read_volatile(),
+            )
+        };
+        tracing::info!(
+            used_mb = used >> 20,
+            peak_mb = peak >> 20,
+            budget_mb = budget >> 20,
+            starved,
+            "streaming budget: the title's streamed pool in use"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -98,6 +135,10 @@ unsafe fn lower(base: usize, asked: u64) {
     let pool = (base + POOL_BUDGET) as *mut u64;
     // SAFETY: caller's promise.
     let own = unsafe { pool.read_volatile() };
+    if asked == 0 {
+        tracing::info!(title_mb = own >> 20, "streaming budget: the title's budget left as it is (VICTORY_STREAM_BUDGET_MB=0, reporting only)");
+        return;
+    }
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
@@ -144,6 +185,8 @@ pub unsafe fn apply(base: usize, size: usize, asked: u64) {
     if PAGER_INIT + PAGER_INIT_PROLOGUE.len() > size
         || POOL_BUDGET + 8 > size
         || CATEGORY_BUDGETS + CATEGORIES * 8 > size
+        || POOL_USED + 8 > size
+        || POOL_PEAK + 8 > size
     {
         tracing::warn!("streaming budget: the image is too small for the offsets (another build?); left as it is");
         return;

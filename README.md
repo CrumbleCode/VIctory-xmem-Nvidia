@@ -230,7 +230,7 @@ Settings go after the mode, or in `run.conf`:
 | `MUTE=1` | No sound |
 | `AUTO_ENTER=1` | Pass the account screen by itself (Enter through the stand-in pad until the world draws; `AUTO_ENTER=xtest`: X11 key events to the window, as before) |
 | `VICTORY_RANGE_ALLOCATOR_FIX=0` | Leave the title's range allocator as it is. By default two load-time patches from upstream #466 fix a race in it that hangs long sessions until the title's watchdog ends them; each patch checks the bytes it changes first. Our four crashes of 2026-12-01 end at the same watchdog place, but that they came from this race is not proven |
-| `VICTORY_STREAM_BUDGET_MB=<MB>` | Lower the title's streaming budget (6,236 MB, sized for a console) to this many MB right after its pager's init, and its ten category budgets in the same ratio, so the title streams less into a smaller card. Off by default; only lowers. After larp's `--stream-budget`. |
+| `VICTORY_STREAM_BUDGET_MB=<MB>` | Lower the title's streaming budget (6,236 MB, sized for a console) to this many MB right after its pager's init, and its ten category budgets in the same ratio, so the title streams less into a smaller card. Off by default; only lowers; `0` only reports. While set, the title's use of the pool, its peak and budget are logged every 10 s. After larp's `--stream-budget`. Not shown to help: in the prologue it changed neither the frame rate nor how full the card got (measured at 2560x1440 and 3840x2160); below the title's steady use (about 2.7 GB) textures pop in. |
 
 The NVIDIA settings are in [nvidia/README.md](nvidia/README.md#settings).
 
