@@ -5029,6 +5029,14 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
+        // Frame generation: the title's interface composite is the draw whose
+        // target as it is now is the frame without the interface; copy it in
+        // front of this draw so the present tags that copy.
+        if ready && let Some(&target) = self.targets.first() {
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                crate::streamline::before_target_draw(list, target as This, p, vertices == 3 && instances == 1);
+            }
+        }
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
