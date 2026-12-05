@@ -897,7 +897,12 @@ alias_map(Device *d, Pool *pool, uint64_t offset, uint64_t size, uint64_t at, ui
 {
    if (!size || ((offset | size | at) & (SMALL - 1)) || offset + size > pool->size)
       return VK_ERROR_MEMORY_MAP_FAILED;
-   const int cpu = prot & (PROT_READ | PROT_WRITE);
+   int cpu = prot & (PROT_READ | PROT_WRITE);
+   /* The title's memory is the console's: it may write through a mapping it
+    * asked to read, as the title does (account/profile data at startup, and
+    * more later). RADV's alias mapping is writable; so is ours. */
+   if (cpu)
+      cpu = PROT_READ | PROT_WRITE;
    Slot *slot = NULL;
    if (cpu && pool->card) {
       if (!(slot = place_card(pool, offset, size, at))) {
