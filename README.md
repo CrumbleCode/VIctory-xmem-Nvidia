@@ -113,6 +113,20 @@ PASS, WARN or FAIL with why; `play` prints its warnings in short.
   the face network's programs (leaving them out gives a neutral mouth), and
   was not their translation's rounding of 16-bit floats, its forms for
   32-lane waves, nor the 16-bit typed buffer path, each tried on its own.
+- Flickering menus, a black or garbled world on some machines (RTX 4090 and
+  5080 with driver 620.73, reported in issue #1): title memory in RAM is the
+  PC's cached memory, bound page by page into sparse buffers, for which the
+  driver offers only card memory. Where the card may skip the processor's
+  caches (PCIe "Enable No Snoop", Device Control bit 11) it can read stale
+  data there. `run.sh doctor` reads the bit where `sudo` needs no password.
+  To look by hand: `lspci -D -d 10de::0300` gives the card's address, then
+  `sudo setpci -s <address> CAP_EXP+8.w` (0x0800 set: on). A tester's
+  workaround, until the next boot: `sudo setpci -s <address>
+  CAP_EXP+8.w=0000:0800` (`=0800:0800` puts it back). `VICTORY_UM_RAM_UNCACHED=1`
+  (a diagnosis) keeps title memory in RAM uncached instead, which no
+  snooping can make stale; the processor then reads it so slowly that the
+  world did not load in 10 minutes here (RTX 4070), so it tells only
+  whether the menus' flicker goes.
 - Only Ada (RTX 40) is tested here. An RTX 3090 (Ampere) on driver 595 was
   reported to work (~14 fps over 40 minutes with ray tracing, the card the
   limit). Its world was black for the first 10-20 minutes before: NVIDIA's

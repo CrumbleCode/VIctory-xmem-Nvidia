@@ -75,6 +75,21 @@ else
     else
       say PASS "Resizable BAR" "BAR1 ${bar} MiB"
     fi
+    # PCIe "Enable No Snoop" (Device Control, bit 11): the card may then read the
+    # PC's memory without the processor's caches; title memory in RAM is cached
+    # memory, so it may read stale data there (README: known problems). Read only,
+    # and only where sudo asks no password; never changed here.
+    while read -r bdf _; do
+      [ -n "$bdf" ] || continue
+      ctl=$(sudo -n setpci -s "$bdf" CAP_EXP+8.w 2>/dev/null)
+      if [ -z "$ctl" ]; then
+        [ $brief = 1 ] || say WARN "No Snoop ($bdf)" "not read (needs root): sudo setpci -s $bdf CAP_EXP+8.w; bit 0x0800 set means on (README: known problems)"
+      elif (( 0x$ctl & 0x0800 )); then
+        say WARN "No Snoop ($bdf)" "on (Device Control $ctl): flickering menus or a black world may come from it (README: known problems)"
+      else
+        say PASS "No Snoop ($bdf)" "off (Device Control $ctl)"
+      fi
+    done < <(lspci -D -d 10de::0300 2>/dev/null; lspci -D -d 10de::0302 2>/dev/null)
   else
     say FAIL "nvidia-smi" "missing: is the NVIDIA driver installed?"
   fi

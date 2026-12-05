@@ -585,9 +585,27 @@ fn load() -> Option<Um> {
     let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
     unsafe { memory_properties(physical, &mut memory) };
     let kinds = &memory.kinds[..memory.types as usize];
-    let ram = kinds
-        .iter()
-        .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
+    let cached = HOST_VISIBLE | HOST_COHERENT | HOST_CACHED;
+    // `VICTORY_UM_RAM_UNCACHED=1` (off; a diagnosis): title memory in RAM is the
+    // PC's uncached memory, which a card that skips the processor's caches
+    // (PCIe No Snoop) cannot read stale. The processor's own reads of it are
+    // far slower: to tell that cause apart, not to play with.
+    let uncached = std::env::var_os("VICTORY_UM_RAM_UNCACHED").is_some_and(|v| v == "1");
+    let ram = match uncached
+        .then(|| kinds.iter().position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT))
+        .flatten()
+    {
+        Some(t) => {
+            tracing::warn!(memory_type = t, "VICTORY_UM_RAM_UNCACHED: title memory in RAM is uncached (a diagnosis; slow)");
+            t
+        }
+        None => {
+            if uncached {
+                tracing::warn!("VICTORY_UM_RAM_UNCACHED: no uncached memory the processor sees; title memory in RAM stays cached");
+            }
+            kinds.iter().position(|k| k.flags == cached)?
+        }
+    } as u32;
     let vram = card_memory(&memory, vendor);
 
     let priority = 1.0f32;
