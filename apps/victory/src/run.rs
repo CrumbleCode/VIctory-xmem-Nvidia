@@ -313,6 +313,17 @@ pub fn run(
             unsafe { victory_loader::stream_budget::apply(image.base(), size, asked) };
         }
     }
+    // Streamed textures one or two levels coarser (after larp's texture
+    // detail): the title's band choice replaced. Off without
+    // VICTORY_TEXTURE_DETAIL (or with 0).
+    #[cfg(windows)]
+    if execute {
+        if let Some(levels) = victory_loader::texture_detail::asked() {
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { victory_loader::texture_detail::apply(image.base(), size, levels) };
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

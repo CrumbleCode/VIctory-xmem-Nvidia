@@ -108,8 +108,10 @@ tracing off or on. At 3840x2160 the render targets take about 3.0 GB
 (1.5 GB at 2560x1440), and the driver's budget for the game shrinks from
 11.2 to 9.9 GB in the first minute while the game's use reaches 9.9 GB.
 A smaller texture pool (`VICTORY_TEXTURE_POOL_MB=1024`) and
-`VICTORY_POOL_SHRINK=1` did not change that (measured): nothing gives memory
-already in use back yet. The open world stayed just under the budget. For
+`VICTORY_POOL_SHRINK=1` did not change that (measured), nor did a lower
+streaming budget (`VICTORY_STREAM_BUDGET_MB`) or coarser textures
+(`VICTORY_TEXTURE_DETAIL`): nothing gives memory already in use back yet.
+The open world stayed just under the budget. For
 the Lab's setting a card with 16 GB or more is recommended; on 12 GB the
 default output, 2560x1440, is what holds (the table above).
 
@@ -231,6 +233,7 @@ Settings go after the mode, or in `run.conf`:
 | `AUTO_ENTER=1` | Pass the account screen by itself (Enter through the stand-in pad until the world draws; `AUTO_ENTER=xtest`: X11 key events to the window, as before) |
 | `VICTORY_RANGE_ALLOCATOR_FIX=0` | Leave the title's range allocator as it is. By default two load-time patches from upstream #466 fix a race in it that hangs long sessions until the title's watchdog ends them; each patch checks the bytes it changes first. Our four crashes of 2026-12-01 end at the same watchdog place, but that they came from this race is not proven |
 | `VICTORY_STREAM_BUDGET_MB=<MB>` | Lower the title's streaming budget (6,236 MB, sized for a console) to this many MB right after its pager's init, and its ten category budgets in the same ratio, so the title streams less into a smaller card. Off by default; only lowers; `0` only reports. While set, the title's use of the pool, its peak and budget are logged every 10 s. After larp's `--stream-budget`. Not shown to help: in the prologue it changed neither the frame rate nor how full the card got (measured at 2560x1440 and 3840x2160); below the title's steady use (about 2.7 GB) textures pop in. |
+| `VICTORY_TEXTURE_DETAIL=1` or `2` | Ask every streamed texture for one or two mip levels coarser than the title would, at every distance (the title's band choice replaced), so streamed textures take less of the card. Off (0) by default. After larp's texture detail option. Not shown to help: textures come out coarser, but the room they free stays inside the texture blocks and the card fills as before (measured at 3840x2160). |
 
 The NVIDIA settings are in [nvidia/README.md](nvidia/README.md#settings).
 
