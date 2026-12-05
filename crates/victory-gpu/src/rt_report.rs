@@ -24,7 +24,10 @@
 //!   with the span the builds take in them, and those of the rehydrates'
 //!   (streamed memory);
 //! - the programs that test rays against structure nodes, by hash, the
-//!   first time a list binds them.
+//!   first time a list binds them, and how often they are dispatched;
+//! - whether anything writes the view the builds' destinations lie in:
+//!   from the first build, every 10 s, a look at the start of each 64 KiB
+//!   of it ([`sample`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -372,7 +375,9 @@ impl Stats {
                 } else {
                     &mut self.arena
                 };
-                set.insert(base, (len, card));
+                if set.insert(base, (len, card)).is_none() && !rehydrated {
+                    sample(base, len);
+                }
             }
             None => self.outside += 1,
         }
@@ -529,15 +534,125 @@ pub fn copied(dest: u64, source: u64, mode: u32) {
     });
 }
 
-/// A program a list binds for the first time: counted when it tests rays
-/// against structure nodes.
-pub(crate) fn bound(hash: &str, container: &[u8]) {
+/// The title pipelines whose program tests rays against structure nodes,
+/// with its hash; and by hash what ran of them: dispatches, their groups,
+/// indirect dispatches (groups unknown).
+static WALKERS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
+static RUNS: Mutex<BTreeMap<String, [u64; 3]>> = Mutex::new(BTreeMap::new());
+
+/// A program of the title's pipeline `this` a list binds for the first
+/// time: counted when it tests rays against structure nodes.
+pub(crate) fn bound(this: usize, hash: &str, container: &[u8]) {
     if !on() || !walks(container) {
         return;
     }
+    WALKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(this, hash.to_owned());
     with(|s| {
         s.walkers.insert(hash.to_owned());
     });
+}
+
+/// A dispatch of the title's pipeline `this` recorded on the host:
+/// counted when its program tests rays (`groups`: `None` for an indirect
+/// one).
+pub(crate) fn dispatched(this: usize, groups: Option<[u32; 3]>) {
+    if !on() {
+        return;
+    }
+    let Some(hash) = WALKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|w| w.get(&this).cloned())
+    else {
+        return;
+    };
+    let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let run = runs.entry(hash).or_default();
+    match groups {
+        Some([x, y, z]) => {
+            run[0] += 1;
+            run[1] += u64::from(x) * u64::from(y) * u64::from(z);
+        }
+        None => run[2] += 1,
+    }
+}
+
+/// The bytes of a view looked at, one look a block.
+const BLOCK: usize = 64 << 10;
+const LOOK: usize = 256;
+
+/// From the first build in it: every 10 s the first [`LOOK`] bytes of every
+/// [`BLOCK`] of the view the builds' destinations lie in (`base`, `len`)
+/// read (as the CPU sees the card's memory there), and how many blocks hold
+/// a byte other than 0, inside the span the builds take and outside it,
+/// and how many changed since the look before. With ray tracing off (the
+/// builder's programs do not run) that says whether anything else writes
+/// the title's structure memory.
+fn sample(base: usize, len: usize) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("victory rt arena".into())
+            .spawn(move || look_at(base, len));
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "host ray tracing: no thread to look at the structure memory");
+        }
+    });
+}
+
+fn look_at(base: usize, len: usize) {
+    let mut last = vec![0u64; len / BLOCK];
+    let mut first = true;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let (low, high) = {
+            let s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+            s.as_ref().map_or((0, 0), |s| (s.arena_low, s.arena_high))
+        };
+        let started = crate::host::now_ms();
+        let mut buf = [0u8; LOOK];
+        let [mut inside, mut outside, mut changed, mut failed, mut span] = [0u64; 5];
+        for (i, seen) in last.iter_mut().enumerate() {
+            let at = base + i * BLOCK;
+            let in_span = (at as u64) < high && (at + BLOCK) as u64 > low;
+            span += u64::from(in_span);
+            // SAFETY: a view of title memory, read through the copy that
+            // fails instead of faulting where it is not mapped.
+            if !unsafe { crate::safecopy::read_wc(buf.as_mut_ptr(), at as *const u8, LOOK) } {
+                failed += 1;
+                continue;
+            }
+            let sum = buf.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            });
+            if buf.iter().any(|&b| b != 0) {
+                if in_span {
+                    inside += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+            changed += u64::from(!first && sum != *seen);
+            *seen = sum;
+        }
+        first = false;
+        tracing::info!(
+            view_mb = len >> 20,
+            blocks = last.len(),
+            span_blocks = span,
+            written_in_span = inside,
+            written_outside = outside,
+            changed,
+            unread = failed,
+            ms = crate::host::now_ms() - started,
+            "host ray tracing: the structure memory's view, blocks of 64 KiB whose first 256 bytes are not all 0 (inside the span the builds take, outside it), changed since 10 s before"
+        );
+    }
 }
 
 /// Whether the program in `container` holds a ray-structure node test.
@@ -655,6 +770,20 @@ fn report() {
         arena_span_mb = mb(s.arena_high.saturating_sub(s.arena_low)),
         "host ray tracing: sizes, the DLL's against the host's (structures standing by destination; prebuilds summed over every call) and the title memory views the structures lie in"
     );
+    let runs = RUNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(h, [n, g, i])| format!("{h}:{n}/{g}/{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !runs.is_empty() {
+        tracing::info!(
+            frame = crate::frame::current(),
+            %runs,
+            "host ray tracing: programs that test rays, dispatched since the start (hash:dispatches/groups/indirect)"
+        );
+    }
     if s.walkers.len() != s.walkers_said {
         s.walkers_said = s.walkers.len();
         let hashes = s.walkers.iter().cloned().collect::<Vec<_>>().join(" ");

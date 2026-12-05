@@ -4094,6 +4094,8 @@ impl State {
             .flatten();
         let threads = [x, y, z];
         let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+        #[cfg(windows)]
+        crate::rt_report::dispatched(self.pipeline as usize, Some([x, y, z]));
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
                 once!(
@@ -5292,6 +5294,8 @@ impl State {
         if crate::pipeline::is_left_out(self.pipeline as This) {
             return true;
         }
+        #[cfg(windows)]
+        crate::rt_report::dispatched(self.pipeline as usize, None);
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
