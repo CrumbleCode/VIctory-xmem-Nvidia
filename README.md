@@ -30,9 +30,10 @@ is why this is Linux only. Details and measurements:
 
 ## Status (2026-12-04)
 
-About 20-23 fps at 2560x1440 (Series X profile, the title rendering
-1706x960, ray tracing off), 15-18 fps with ray tracing on, on the one
-machine tested: Ryzen 7 5800X, 32 GB, RTX 4070 12 GB, Ubuntu 24.04, NVIDIA
+About 20-21 fps in the prologue and 16-17 fps in our heavy open world
+replay at 2560x1440 (Series X profile, the title rendering 1706x960, ray
+tracing off); 15-17 and 14-15 fps with ray tracing on; on the one machine
+tested: Ryzen 7 5800X, 32 GB, RTX 4070 12 GB, Ubuntu 24.04, NVIDIA
 615.71.09 with the open kernel modules. Ray tracing is off by default since
 2026-12-04, as in other builds: the title's rays cost ~10 ms a frame here,
 and a light estimate stands in for them (`VICTORY_BVH_BUILDER=1` turns them
@@ -49,18 +50,19 @@ Replays of the same recorded input (`VICTORY_INPUT_REPLAY`), RTX 4070 12 GB,
 Ryzen 7 5800X, driver 615.71.09, output 2560x1440 from the title's 1706x960
 (render scale 2/3, the default), frame generation off. Frames a second from
 5-second samples, over the stretch each replay repeats (a replay drifts once
-the frame rate changes where the player walks): the open world 5-35 s after
-the world is ready, the prison 85-125 s.
+the frame rate changes where the player walks): the prologue (prison) 85-125 s
+after the world is ready, the open world 12-60 s (its first seconds are the
+replay's light start). The open world replay is our own heavy stress scene
+(running along busy roads), heavier than the scenes builds usually report.
 
 | Scene | Ray tracing | Median fps | 5 % low (5 s) | Frame time p95 | Runs |
 |---|---|---|---|---|---|
-| Open world | off (default) | 21.6-23.5 | 15.2-15.7 | 64-66 ms | 3 |
-| Open world | on (`VICTORY_BVH_BUILDER=1`) | 15.2-17.8 | 8.7-13.3 | 75-115 ms | 2 |
-| Prison | off (default) | 20.1-21.4 | 17.7-18.2 | 55-57 ms | 2 |
-| Prison | on (`VICTORY_BVH_BUILDER=1`) | 15.6-17.1 | 13.0-15.8 | 63-77 ms | 2 |
-| Open world, 12-60 s | off, render scale 2/3 (default) | 16.3-17.0 | 14.9-15.5 | 64-67 ms | 3 |
-| Open world, 12-60 s | off, `VICTORY_RENDER_SCALE=0.5` | 19.6-20.3 | 16.7-19.0 | 53-60 ms | 2 |
-| Prison | off, `VICTORY_RENDER_SCALE=0.5` | 25.0-25.4 | 22.2-23.0 | 44-45 ms | 2 |
+| Prologue (prison) | off (default) | 20.1-21.4 | 17.7-18.2 | 55-57 ms | 2 |
+| Prologue (prison) | on (`VICTORY_BVH_BUILDER=1`) | 15.6-17.1 | 13.0-15.8 | 63-77 ms | 2 |
+| Prologue (prison) | off, `VICTORY_RENDER_SCALE=0.5` | 25.0-25.4 | 22.2-23.0 | 44-45 ms | 2 |
+| Open world (heavy stress scene, our own replay) | off (default) | 16.3-17.0 | 14.9-15.5 | 64-67 ms | 3 |
+| Open world (heavy stress scene) | on (`VICTORY_BVH_BUILDER=1`) | 14.2-14.9 | 12.1-14.0 | 72-83 ms | 3 |
+| Open world (heavy stress scene) | off, `VICTORY_RENDER_SCALE=0.5` | 19.6-20.3 | 16.7-19.0 | 53-60 ms | 2 |
 
 With ray tracing off the frame line counts ~170-400 dropped dispatches a
 frame: those are the structure builder's, left out on purpose ("without rays,
@@ -69,9 +71,54 @@ per frame" in the log). `VICTORY_RENDER_SCALE=0.5` (1280x720 inside
 slightly softer picture (lettering, hair) and nothing else changed; it is an
 option, the default stays 2/3. It makes no pipelines of its own since the
 embedded samplers keep their places (d4ddd5f): its runs made the same
-prepared pipelines from their blobs as the default's. (The open world's
-0.5 rows are taken over 12-60 s: one of its replays held a loading stall in
-5-35 s.)
+prepared pipelines from their blobs as the default's.
+
+### PortWatch Lab settings
+
+The [PortWatch Lab](https://portwatch-vi.xyz/lab/) compares
+builds at one setting: the title rendering 2560x1440, output 3840x2160, no
+frame generation. Here that is, in `run.conf`:
+
+```sh
+VICTORY_OUTPUT=3840x2160
+KEEP_FREE=7168
+# VICTORY_BVH_BUILDER=1    # ray tracing on
+```
+
+The render scale stays at its default (2/3: 2560x1440 inside 3840x2160);
+this build has no frame generation. `KEEP_FREE=7168`: see "Known problems"
+(the game's memory cap).
+
+Measured 2026-12-05 on the machine above (RTX 4070 12 GB, driver 615.71.09),
+replays of the same recorded input. Mean, lowest and highest are over the
+5-second samples of the whole replay after the world is ready (samples with
+a blank screen while the world fades in left out). The replays last 90 s
+(open world) and 130 s (prologue), shorter than the Lab's 5 minutes.
+
+| Scene | Ray tracing | Mean fps | Lowest (5 s) | Highest (5 s) | Card memory, of the driver's budget | Runs |
+|---|---|---|---|---|---|---|
+| Prologue (prison) | off | 6.6 | 1.9 | 13.8 | 100 % | 1 |
+| Prologue (prison) | on | 5.2 | 1.5 | 12.7 | 100 % | 1 |
+| Open world (heavy stress scene, our own replay) | off | 12.7-13.0 | 9.9-10.9 | 18.1-19.3 | 98 % | 2 |
+| Open world (heavy stress scene) | on | 12.0 | 9.0 | 15.5 | 94 % | 1 |
+
+**4K output does not hold on a 12 GB card in the prologue.** It runs at
+12-14 fps for about a minute, then drops to 2-4 fps until the end, with ray
+tracing off or on. At 3840x2160 the render targets take about 3.0 GB
+(1.5 GB at 2560x1440), and the driver's budget for the game shrinks from
+11.2 to 9.9 GB in the first minute while the game's use reaches 9.9 GB.
+A smaller texture pool (`VICTORY_TEXTURE_POOL_MB=1024`) and
+`VICTORY_POOL_SHRINK=1` did not change that (measured): nothing gives memory
+already in use back yet. The open world stayed just under the budget. For
+the Lab's setting a card with 16 GB or more is recommended; on 12 GB the
+default output, 2560x1440, is what holds (the table above).
+
+What the Lab's setting needs, in short: Linux (tested under X11) with
+NVIDIA's open kernel modules; driver 615.71.09 (620.73.04 runs too, but the
+player character's lips look wrong with it; avoid 620.70.x); 16 GB of VRAM
+or more for 4K (12 GB for 2560x1440); Resizable BAR on; and patience the
+first time: `play` prepares every pipeline from your dump first, which takes
+hours. `./run.sh doctor` checks a machine against all of this.
 
 ## Tested on
 
@@ -133,6 +180,12 @@ PASS, WARN or FAIL with why; `play` prints its warnings in short.
   shader cache missed the large ray tracing pipelines every start (their
   embedded samplers' places differed from run to run), fixed since; see
   [nvidia/README.md](nvidia/README.md#shaders-and-pipelines).
+- The game can end about a minute into the open world with no message (its
+  log ends in "Terminated"): `run.sh` caps the game's memory at what is free
+  when it starts, less `KEEP_FREE` (8 GB by default), and the open world
+  needs about 18 GB inside that cap. With about 26 GB free at the start (a
+  32 GB machine with a browser open) it no longer fits. `KEEP_FREE=7168` (in
+  `run.conf` or on the command line), or fewer programs open, avoids it.
 - On Cinnamon the desktop was reported to crash with the game in a window:
   `VICTORY_FULLSCREEN=1`.
 - The very first run on a new NVIDIA shader cache (and the first after a
