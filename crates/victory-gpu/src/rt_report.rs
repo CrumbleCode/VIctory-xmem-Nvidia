@@ -173,6 +173,9 @@ pub(crate) struct Geometry {
     pub(crate) indices: u32,
     pub(crate) vertices: u32,
     pub(crate) stride: u64,
+    /// Corners 0 and 2 of a packed index buffer's triangles change places
+    /// (the stride's bit 15).
+    pub(crate) swap: bool,
 }
 
 /// The title addresses of a geometry's transform, index buffer and vertex
@@ -197,6 +200,7 @@ pub(crate) fn geometry(g: u64) -> Result<Geometry, Refusal> {
         // The console's stride is the low 15 bits (bit 15 swaps corners of a
         // packed index buffer's triangles).
         stride: r64(g + 48)? & 0x7FFF,
+        swap: r64(g + 48)? & 0x8000 != 0,
     })
 }
 
@@ -956,7 +960,8 @@ mod tests {
                 vertex_format: 16,
                 indices: 301,
                 vertices: 90,
-                stride: 8
+                stride: 8,
+                swap: true
             }
         );
         assert_eq!(triangles(&geometry), 100);
@@ -984,6 +989,7 @@ mod tests {
             indices: 0,
             vertices: 3,
             stride: 10,
+            swap: false,
         };
         assert_eq!(host_geometry(&odd, PRESENT).err(), Some(Refusal::Alignment));
         let unknown = Geometry {

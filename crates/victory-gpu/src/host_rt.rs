@@ -6,31 +6,37 @@
 //! steps of the plan). What this step shows is what building them costs:
 //! time on the card, memory on it, and whether the driver takes it.
 //!
-//! **What is built.** A bottom level of triangle geometries whose index and
-//! vertex formats the host takes as they are, and whose buffers lie in
-//! title memory the card sees ([`crate::um::gpu_at`]). Counted and left to
-//! the DLL alone:
+//! **What is built.** A bottom level of triangle geometries. Their buffers
+//! are read where they lie in title memory the card sees
+//! ([`crate::um::gpu_at`]). Two console formats are decoded on the CPU
+//! first ([`decode`]) and uploaded: packed 16-bit indices (format 53) and
+//! quantised positions (format 16). The bytes are read at the title's call,
+//! as the title memory holds them then. A decoded index past the vertex
+//! count, or a position that is not finite, leaves the structure out
+//! (counted). Counted and left to the DLL alone:
 //! - updates: the host's structure stays as it was last built;
-//! - packed 16-bit indices (format 53) and quantised positions (format 16),
-//!   which need decoding first;
 //! - top levels.
 //!
 //! The builds are recorded on the host list behind the title's list, at the
 //! title's call, between two barriers ([`crate::external::record`]).
 //!
-//! **Memory.** Destinations and scratch are ranges of a few large buffers
-//! (64 MB each, or one the size of a larger structure): few allocations,
-//! which spares the driver's table of mappings. Destinations take at most
-//! [`DEST_MOST`] and scratch at most [`SCRATCH_MOST`]; past that a build is
-//! left out (counted). A structure built over at the same address, and every
-//! scratch range, is given back once the submissions that may use it have
-//! finished ([`crate::host::retire`]).
+//! **Memory.** Destinations, scratch and uploads are ranges of a few large
+//! buffers (64 MB each, or one the size of a larger need): few
+//! allocations, which spares the driver's table of mappings. Destinations
+//! take at most [`DEST_MOST`] on the card, scratch at most [`SCRATCH_MOST`],
+//! and uploads at most [`UPLOAD_MOST`] of the PC's memory; past that a
+//! build is left out (counted). A structure built over at the same address,
+//! and every scratch and upload range, is given back once the submissions
+//! that may use it have finished ([`crate::host::retire`]).
 //!
 //! **Out of the game.** `VICTORY_HOST_RT_CAPTURE=<dir>` (with `report` or
-//! `1`) writes the first bottom levels the host would build, with their
-//! buffers' bytes, to `<dir>`. The ignored test
-//! `probe_builds_captured_bottom_levels` builds them on the PC's GPU with
-//! this module's own code (`VICTORY_HOST_RT_PROBE=<dir>`).
+//! `1`) writes the first bottom levels the host would build to `<dir>`, with
+//! their buffers' bytes as the title has them (packed and quantised ones
+//! undecoded). The ignored test `probe_builds_captured_bottom_levels` builds
+//! them on the PC's GPU with this module's own code
+//! (`VICTORY_HOST_RT_PROBE=<dir>`).
+
+mod decode;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -54,23 +60,28 @@ const UPDATE: u32 = 0x20;
 pub(crate) enum Skip {
     Top,
     Update,
-    Packed,
     Refused(Refusal),
     NotSeenByCard,
     Unaligned,
     Empty,
+    /// A packed or quantised buffer not read or not decoded whole.
+    Undecodable,
+    /// Decoded, an index past the vertex count or a position not finite.
+    Invalid,
 }
 
-/// One geometry as the host builds it: the title's description, and the
-/// host GPU addresses of its transform, index buffer and vertex buffer (0
-/// for none).
-pub(crate) struct Placed {
-    pub(crate) g: Geometry,
-    pub(crate) at: [u64; 3],
+/// One of a geometry's buffers (transform, index, vertex): none, on the
+/// card at a host address, or the title's bytes, which the host uploads (a
+/// packed or quantised buffer's decoded first).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Buffer {
+    None,
+    Card(u64),
+    Bytes(Vec<u8>),
 }
 
-fn packed(g: &Geometry) -> bool {
-    g.index_format == 53 || g.vertex_format == 16
+fn packed_slot(g: &Geometry, slot: usize) -> bool {
+    (slot == 1 && g.index_format == 53) || (slot == 2 && g.vertex_format == 16)
 }
 
 /// The bytes of one vertex of `format` that the host reads.
@@ -85,11 +96,13 @@ fn element(format: u32) -> Option<u64> {
 }
 
 /// The bytes the host reads of a geometry's transform, index buffer and
-/// vertex buffer.
+/// vertex buffer. A packed index buffer's (format 53) is a stand-in: its
+/// bytes come from its header ([`decode::packed_len`]). A quantised vertex
+/// buffer's header lies before it ([`decode::HEADER`]).
 pub(crate) fn lengths(g: &Geometry) -> Option<[u64; 3]> {
     let index = match g.index_format {
         0 => 0,
-        57 => 2 * u64::from(g.indices),
+        57 | 53 => 2 * u64::from(g.indices),
         42 => 4 * u64::from(g.indices),
         _ => return None,
     };
@@ -100,33 +113,146 @@ pub(crate) fn lengths(g: &Geometry) -> Option<[u64; 3]> {
     Some([if g.transform { 48 } else { 0 }, index, vertex])
 }
 
-/// The host's description of a geometry, with its buffers' addresses.
-pub(crate) fn host_desc(p: &Placed) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Skip> {
-    if packed(&p.g) {
-        return Err(Skip::Packed);
-    }
-    let mut d = host_geometry(&p.g, PRESENT).map_err(Skip::Refused)?;
-    let [transform, index, vertex] = p.at;
-    let index_size = if p.g.index_format == 57 { 2 } else { 4 };
-    let comp = component(p.g.vertex_format).unwrap_or(1);
-    if transform % 16 != 0 || index % index_size != 0 || vertex % comp != 0 {
-        return Err(Skip::Unaligned);
-    }
-    // SAFETY: `host_geometry` describes triangles.
-    let mut t = unsafe { d.Anonymous.Triangles };
-    t.Transform3x4 = transform;
-    t.IndexBuffer = index;
-    t.VertexBuffer.StartAddress = vertex;
-    d.Anonymous = D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: t };
-    Ok(d)
+/// One geometry ready for the host: its description, with 0 for the
+/// addresses of buffers still to upload, and those buffers' bytes by slot
+/// (transform, index, vertex).
+pub(crate) struct Ready {
+    pub(crate) desc: D3D12_RAYTRACING_GEOMETRY_DESC,
+    pub(crate) uploads: [Option<Vec<u8>>; 3],
+    pub(crate) decoded: bool,
 }
 
-/// One bottom level to build: its flags (without an update's) and its
-/// geometries as the host builds them.
+/// The host's description of geometry `g` with its buffers `raw`; a packed
+/// index buffer and quantised positions decoded.
+pub(crate) fn prepare(g: &Geometry, raw: [Buffer; 3]) -> Result<Ready, Skip> {
+    let mut d = host_geometry(g, PRESENT).map_err(Skip::Refused)?;
+    let [transform, index, vertex] = raw;
+    let mut decoded = false;
+    let index = match (g.index_format, index) {
+        (53, Buffer::Bytes(b)) => {
+            let indices = decode::unpack(&b, g.indices / 3, g.swap).ok_or(Skip::Undecodable)?;
+            if indices.iter().any(|&i| u32::from(i) >= g.vertices) {
+                return Err(Skip::Invalid);
+            }
+            decoded = true;
+            Buffer::Bytes(indices.iter().flat_map(|i| i.to_le_bytes()).collect())
+        }
+        (53, _) => return Err(Skip::Undecodable),
+        (_, other) => other,
+    };
+    let vertex = match (g.vertex_format, vertex) {
+        (16, Buffer::Bytes(b)) => {
+            let p = decode::unquantise(&b, g.vertices, g.stride).ok_or(Skip::Undecodable)?;
+            if !p.iter().all(|x| x.is_finite()) {
+                return Err(Skip::Invalid);
+            }
+            decoded = true;
+            Buffer::Bytes(p.iter().flat_map(|x| x.to_le_bytes()).collect())
+        }
+        (16, _) => return Err(Skip::Undecodable),
+        (_, other) => other,
+    };
+    let index_size = if matches!(g.index_format, 57 | 53) {
+        2
+    } else {
+        4
+    };
+    let comp = component(g.vertex_format).unwrap_or(1);
+    let mut at = [0u64; 3];
+    let mut uploads: [Option<Vec<u8>>; 3] = Default::default();
+    for (k, b) in [transform, index, vertex].into_iter().enumerate() {
+        match b {
+            Buffer::None => {}
+            Buffer::Card(a) => at[k] = a,
+            Buffer::Bytes(bytes) => uploads[k] = Some(bytes),
+        }
+    }
+    if at[0] % 16 != 0 || at[1] % index_size != 0 || at[2] % comp != 0 {
+        return Err(Skip::Unaligned);
+    }
+    set_addresses(&mut d, at);
+    Ok(Ready {
+        desc: d,
+        uploads,
+        decoded,
+    })
+}
+
+fn set_addresses(d: &mut D3D12_RAYTRACING_GEOMETRY_DESC, at: [u64; 3]) {
+    // SAFETY: the descriptions made here are of triangles.
+    let mut t = unsafe { d.Anonymous.Triangles };
+    t.Transform3x4 = at[0];
+    t.IndexBuffer = at[1];
+    t.VertexBuffer.StartAddress = at[2];
+    d.Anonymous = D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: t };
+}
+
+/// One bottom level to build: its flags (without an update's), its
+/// geometries as the host builds them, and the bytes to upload for them
+/// (geometry, slot, bytes).
 pub(crate) struct Job {
     pub(crate) flags: u32,
     pub(crate) descs: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    pub(crate) uploads: Vec<(usize, usize, Vec<u8>)>,
     pub(crate) triangles: u64,
+    pub(crate) decoded: u64,
+}
+
+impl Job {
+    pub(crate) fn new(flags: u32) -> Self {
+        Self {
+            flags,
+            descs: Vec::new(),
+            uploads: Vec::new(),
+            triangles: 0,
+            decoded: 0,
+        }
+    }
+
+    pub(crate) fn add(&mut self, g: &Geometry, ready: Ready) {
+        let i = self.descs.len();
+        self.descs.push(ready.desc);
+        for (slot, bytes) in ready.uploads.into_iter().enumerate() {
+            if let Some(bytes) = bytes {
+                self.uploads.push((i, slot, bytes));
+            }
+        }
+        self.triangles += triangles_of(g);
+        self.decoded += u64::from(ready.decoded);
+    }
+
+    /// Bytes to upload, on [`ALIGN`] each.
+    fn upload_bytes(&self) -> u64 {
+        self.uploads
+            .iter()
+            .map(|(_, _, b)| (b.len() as u64).max(1).next_multiple_of(ALIGN))
+            .sum()
+    }
+
+    /// Writes the uploads into one range of `arena` and puts their
+    /// addresses in the descriptions; the range, if there were uploads.
+    pub(crate) fn upload(
+        &mut self,
+        device: &ID3D12Device,
+        arena: &mut Arena,
+    ) -> Result<Option<Range>, ()> {
+        let total = self.upload_bytes();
+        if total == 0 {
+            return Ok(None);
+        }
+        let (range, gpu) = arena.take(device, total).ok_or(())?;
+        let mut offset = 0;
+        for (i, slot, bytes) in &self.uploads {
+            arena.write(range, offset, bytes);
+            // SAFETY: the descriptions made here are of triangles.
+            let t = unsafe { self.descs[*i].Anonymous.Triangles };
+            let mut at = [t.Transform3x4, t.IndexBuffer, t.VertexBuffer.StartAddress];
+            at[*slot] = gpu + offset;
+            set_addresses(&mut self.descs[*i], at);
+            offset += (bytes.len() as u64).max(1).next_multiple_of(ALIGN);
+        }
+        Ok(Some(range))
+    }
 }
 
 pub(crate) fn inputs(job: &Job) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
@@ -159,8 +285,8 @@ pub(crate) fn record_one(list: &ID3D12GraphicsCommandList4, job: &Job, dest: u64
         ScratchAccelerationStructureData: scratch,
     };
     // SAFETY: an open list; the descriptions live through the call, the
-    // destination and scratch are ranges of buffers that outlive the list's
-    // submission.
+    // destination, scratch and uploads are ranges of buffers that outlive
+    // the list's submission.
     unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
 }
 
@@ -173,26 +299,62 @@ pub(crate) fn uav_barrier(list: &ID3D12GraphicsCommandList4) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
-/// A title geometry at `g`, with the card's addresses of its buffers.
-fn place(g: u64) -> Result<Placed, Skip> {
-    let geometry = geometry(g).map_err(Skip::Refused)?;
-    if packed(&geometry) {
-        return Err(Skip::Packed);
+/// `len` bytes of title memory at `at`, read with faults caught.
+fn read_title(at: u64, len: u64) -> Option<Vec<u8>> {
+    if at == 0 || len > CAPTURE_ONE {
+        return None;
     }
+    let mut out = vec![0u8; len as usize];
+    // SAFETY: a buffer of `len` bytes; the title address is read with
+    // faults caught.
+    unsafe { crate::safecopy::read_wc(out.as_mut_ptr(), at as *const u8, out.len()) }.then_some(out)
+}
+
+/// The title's bytes of a packed index buffer at `at` (from its header to
+/// its end), or of quantised positions of `len` bytes at `at` (with their
+/// header before them).
+fn packed_bytes(slot: usize, at: u64, len: u64) -> Option<Vec<u8>> {
+    if slot == 2 {
+        let header = at.checked_sub(decode::HEADER)?;
+        return read_title(header, decode::HEADER + len);
+    }
+    let head = read_title(at, 12)?;
+    let word = |i: usize| u32::from_le_bytes(head[4 * i..4 * i + 4].try_into().unwrap());
+    let head = [word(0), word(1), word(2)];
+    let blocks = u64::from(head[0] & 0x1_FFFF);
+    let records = if blocks <= 4096 {
+        read_title(at + 12, 16 * blocks)?
+    } else {
+        Vec::new()
+    };
+    read_title(at, decode::packed_len(head, &records)?)
+}
+
+/// A title geometry at `g` and its buffers: packed and quantised ones as
+/// the title's bytes, the others where the card sees them (`as_bytes`: as
+/// the title's bytes too, for a capture).
+fn take_geometry(g: u64, as_bytes: bool) -> Result<(Geometry, [Buffer; 3]), Skip> {
+    let geometry = geometry(g).map_err(Skip::Refused)?;
     host_geometry(&geometry, PRESENT).map_err(Skip::Refused)?;
     let titles = buffers(g).ok_or(Skip::Refused(Refusal::Unreadable))?;
     let lens = lengths(&geometry).ok_or(Skip::Refused(Refusal::VertexFormat))?;
-    let mut at = [0; 3];
-    for i in 0..3 {
-        if lens[i] == 0 {
+    let mut out = [Buffer::None, Buffer::None, Buffer::None];
+    for k in 0..3 {
+        if lens[k] == 0 {
             continue;
         }
-        if titles[i] == 0 {
+        if titles[k] == 0 {
             return Err(Skip::Refused(Refusal::Unreadable));
         }
-        at[i] = crate::um::gpu_at(titles[i], lens[i]).ok_or(Skip::NotSeenByCard)?;
+        out[k] = if packed_slot(&geometry, k) {
+            Buffer::Bytes(packed_bytes(k, titles[k], lens[k]).ok_or(Skip::Undecodable)?)
+        } else if as_bytes {
+            Buffer::Bytes(read_title(titles[k], lens[k]).ok_or(Skip::Refused(Refusal::Unreadable))?)
+        } else {
+            Buffer::Card(crate::um::gpu_at(titles[k], lens[k]).ok_or(Skip::NotSeenByCard)?)
+        };
     }
-    Ok(Placed { g: geometry, at })
+    Ok((geometry, out))
 }
 
 /// The bottom level of the inputs at `inputs`, as the host builds it.
@@ -207,18 +369,13 @@ fn plan(inputs: u64) -> Result<Job, Skip> {
     if h.count == 0 || h.count > MOST_GEOMETRIES {
         return Err(Skip::Empty);
     }
-    let mut descs = Vec::with_capacity(h.count as usize);
-    let mut triangles = 0;
+    let mut job = Job::new(h.flags);
     for i in 0..u64::from(h.count) {
-        let p = place(h.descs + i * 56)?;
-        triangles += triangles_of(&p.g);
-        descs.push(host_desc(&p)?);
+        let (g, raw) = take_geometry(h.descs + i * 56, false)?;
+        let ready = prepare(&g, raw)?;
+        job.add(&g, ready);
     }
-    Ok(Job {
-        flags: h.flags,
-        descs,
-        triangles,
-    })
+    Ok(job)
 }
 
 fn triangles_of(g: &Geometry) -> u64 {
@@ -229,13 +386,15 @@ fn triangles_of(g: &Geometry) -> u64 {
     }) / 3
 }
 
-/// The size of one buffer of an arena, unless a structure needs more.
+/// The size of one buffer of an arena, unless a need is larger.
 const CHUNK: u64 = 64 << 20;
 /// D3D12's alignment of a structure and of its scratch.
 const ALIGN: u64 = 256;
-/// The most the destinations' and the scratch's buffers take on the card.
+/// The most the destinations' and the scratch's buffers take on the card,
+/// and the uploads' in the PC's memory.
 const DEST_MOST: u64 = 1536 << 20;
 const SCRATCH_MOST: u64 = 512 << 20;
+const UPLOAD_MOST: u64 = 256 << 20;
 
 /// The free ranges of one buffer: first fit, joined again when given back.
 pub(crate) struct Spaces {
@@ -287,18 +446,39 @@ pub(crate) struct Range {
     len: u64,
 }
 
-/// Buffers of the host's own on the card, in one state, handed out in
-/// ranges.
+struct Chunk {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    /// Where the CPU writes it (an upload buffer's), else 0.
+    cpu: usize,
+    spaces: Spaces,
+}
+
+/// Buffers of the host's own, on the card (in one state) or for uploads,
+/// handed out in ranges.
 pub(crate) struct Arena {
+    upload: bool,
     state: D3D12_RESOURCE_STATES,
     most: u64,
-    chunks: Vec<(ID3D12Resource, u64, Spaces)>,
+    chunks: Vec<Chunk>,
 }
 
 impl Arena {
+    /// Buffers on the card, which shaders may write, in `state`.
     pub(crate) fn new(state: D3D12_RESOURCE_STATES, most: u64) -> Self {
         Self {
+            upload: false,
             state,
+            most,
+            chunks: Vec::new(),
+        }
+    }
+
+    /// Upload buffers, which the CPU writes and the card reads.
+    pub(crate) fn uploads(most: u64) -> Self {
+        Self {
+            upload: true,
+            state: D3D12_RESOURCE_STATE_GENERIC_READ,
             most,
             chunks: Vec::new(),
         }
@@ -308,15 +488,15 @@ impl Arena {
     /// has room, while the arena stays within its most.
     pub(crate) fn take(&mut self, device: &ID3D12Device, len: u64) -> Option<(Range, u64)> {
         let len = len.max(1).next_multiple_of(ALIGN);
-        for (i, (_, gpu, spaces)) in self.chunks.iter_mut().enumerate() {
-            if let Some(at) = spaces.take(len) {
+        for (i, c) in self.chunks.iter_mut().enumerate() {
+            if let Some(at) = c.spaces.take(len) {
                 return Some((
                     Range {
                         chunk: i as u32,
                         at,
                         len,
                     },
-                    *gpu + at,
+                    c.gpu + at,
                 ));
             }
         }
@@ -324,12 +504,23 @@ impl Arena {
         if self.bytes() + size > self.most {
             return None;
         }
-        let buffer = buffer(device, size, self.state)?;
+        let buffer = buffer(device, size, self.upload, self.state)?;
         // SAFETY: a buffer just made.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut cpu = std::ptr::null_mut();
+        if self.upload {
+            let nothing_read = D3D12_RANGE { Begin: 0, End: 0 };
+            // SAFETY: an upload buffer just made, mapped for its lifetime.
+            unsafe { buffer.Map(0, Some(&nothing_read), Some(&mut cpu)) }.ok()?;
+        }
         let mut spaces = Spaces::new(size);
         let at = spaces.take(len)?;
-        self.chunks.push((buffer, gpu, spaces));
+        self.chunks.push(Chunk {
+            buffer,
+            gpu,
+            cpu: cpu as usize,
+            spaces,
+        });
         Some((
             Range {
                 chunk: self.chunks.len() as u32 - 1,
@@ -340,40 +531,78 @@ impl Arena {
         ))
     }
 
+    /// Writes `bytes` at `offset` into range `r` of an upload arena.
+    pub(crate) fn write(&self, r: Range, offset: u64, bytes: &[u8]) {
+        let Some(c) = self.chunks.get(r.chunk as usize) else {
+            return;
+        };
+        if c.cpu == 0 || offset + bytes.len() as u64 > r.len {
+            return;
+        }
+        // SAFETY: within a range handed out of a mapped upload buffer,
+        // which no other range overlaps.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                (c.cpu as *mut u8).add((r.at + offset) as usize),
+                bytes.len(),
+            );
+        }
+    }
+
     pub(crate) fn give(&mut self, r: Range) {
-        if let Some((_, _, spaces)) = self.chunks.get_mut(r.chunk as usize) {
-            spaces.give(r.at, r.len);
+        if let Some(c) = self.chunks.get_mut(r.chunk as usize) {
+            c.spaces.give(r.at, r.len);
         }
     }
 
     /// The bytes of its buffers, and of those the bytes handed out.
     pub(crate) fn bytes(&self) -> u64 {
-        self.chunks.iter().map(|(_, _, s)| s.len).sum()
+        self.chunks.iter().map(|c| c.spaces.len).sum()
     }
 
     pub(crate) fn used(&self) -> u64 {
-        self.chunks.iter().map(|(_, _, s)| s.len - s.free()).sum()
+        self.chunks
+            .iter()
+            .map(|c| c.spaces.len - c.spaces.free())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn buffer(&self, r: Range) -> Option<&ID3D12Resource> {
+        self.chunks.get(r.chunk as usize).map(|c| &c.buffer)
     }
 }
 
-/// A buffer on the card that shaders may write, in `state`.
+/// A buffer of `size` bytes: on the card, which shaders may write, or an
+/// upload buffer; in `state`.
 fn buffer(
     device: &ID3D12Device,
     size: u64,
+    upload: bool,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
+        Type: if upload {
+            D3D12_HEAP_TYPE_UPLOAD
+        } else {
+            D3D12_HEAP_TYPE_DEFAULT
+        },
         ..Default::default()
     };
-    let desc = buffer_desc(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let flags = if upload {
+        D3D12_RESOURCE_FLAG_NONE
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    };
+    let desc = buffer_desc(size, flags);
     let mut out: Option<ID3D12Resource> = None;
     // SAFETY: descriptions of a plain buffer.
     let made = unsafe {
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
     };
     if let Err(e) = made {
-        tracing::warn!(size, error = %e, "host ray tracing: no buffer for structures");
+        tracing::warn!(size, upload, error = %e, "host ray tracing: no buffer for structures");
     }
     out
 }
@@ -400,6 +629,7 @@ pub(crate) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOU
 struct Host {
     dests: Arena,
     scratch: Arena,
+    uploads: Arena,
     standing: HashMap<u64, Range>,
 }
 
@@ -416,8 +646,16 @@ fn host_of(guard: &mut Option<Host>) -> &mut Host {
             DEST_MOST,
         ),
         scratch: Arena::new(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, SCRATCH_MOST),
+        uploads: Arena::uploads(UPLOAD_MOST),
         standing: HashMap::new(),
     })
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    Dest,
+    Scratch,
+    Upload,
 }
 
 /// A range given back when dropped: handed to [`crate::host::retire`], so
@@ -425,17 +663,17 @@ fn host_of(guard: &mut Option<Host>) -> &mut Host {
 /// [`HOST`] held.
 struct Lent {
     range: Range,
-    scratch: bool,
+    which: Which,
 }
 
 impl Drop for Lent {
     fn drop(&mut self) {
         let mut guard = lock();
         if let Some(h) = guard.as_mut() {
-            if self.scratch {
-                h.scratch.give(self.range);
-            } else {
-                h.dests.give(self.range);
+            match self.which {
+                Which::Dest => h.dests.give(self.range),
+                Which::Scratch => h.scratch.give(self.range),
+                Which::Upload => h.uploads.give(self.range),
             }
         }
     }
@@ -447,7 +685,7 @@ const GEOMETRIES: usize = 2;
 const TRIANGLES: usize = 3;
 const TOP: usize = 4;
 const UPDATES: usize = 5;
-const PACKED: usize = 6;
+const UNDECODABLE: usize = 6;
 const REFUSED: usize = 7;
 const NOT_SEEN: usize = 8;
 const UNALIGNED: usize = 9;
@@ -456,7 +694,11 @@ const NO_LIST: usize = 11;
 const NO_ROOM: usize = 12;
 const REPLACED: usize = 13;
 const DROPPED: usize = 14;
-static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+const INVALID: usize = 15;
+const DECODED: usize = 16;
+const PLAN_US: usize = 17;
+const UPLOADED: usize = 18;
+static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 fn count(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Relaxed);
@@ -467,7 +709,8 @@ fn skipped(skip: Skip) {
         match skip {
             Skip::Top => TOP,
             Skip::Update => UPDATES,
-            Skip::Packed => PACKED,
+            Skip::Undecodable => UNDECODABLE,
+            Skip::Invalid => INVALID,
             Skip::Refused(_) => REFUSED,
             Skip::NotSeenByCard => NOT_SEEN,
             Skip::Unaligned => UNALIGNED,
@@ -503,6 +746,7 @@ pub fn seen(list: usize, count_of: u32, descs: u64, rehydrate: bool) {
     let Some(device) = crate::rt_report::device() else {
         return;
     };
+    let started = std::time::Instant::now();
     let mut jobs = Vec::new();
     let mut dropped = Vec::new();
     each(&mut |dest, inputs| match plan(inputs) {
@@ -516,6 +760,7 @@ pub fn seen(list: usize, count_of: u32, descs: u64, rehydrate: bool) {
             }
         }
     });
+    count(PLAN_US, started.elapsed().as_micros() as u64);
     let mut gone = Vec::new();
     let mut ready = Vec::new();
     {
@@ -526,26 +771,32 @@ pub fn seen(list: usize, count_of: u32, descs: u64, rehydrate: bool) {
                 count(DROPPED, 1);
                 gone.push(Lent {
                     range,
-                    scratch: false,
+                    which: Which::Dest,
                 });
             }
         }
-        for (dest, job) in jobs {
+        for (dest, mut job) in jobs {
             let [result, scratch] = sizes(&device, &job);
             if result == 0 {
                 skipped(Skip::Refused(Refusal::Layout));
                 continue;
             }
+            let Ok(up) = job.upload(&device, &mut h.uploads) else {
+                count(NO_ROOM, 1);
+                continue;
+            };
             let Some(d) = h.dests.take(&device, result) else {
+                up.map(|u| h.uploads.give(u));
                 count(NO_ROOM, 1);
                 continue;
             };
             let Some(s) = h.scratch.take(&device, scratch) else {
+                up.map(|u| h.uploads.give(u));
                 h.dests.give(d.0);
                 count(NO_ROOM, 1);
                 continue;
             };
-            ready.push((dest, job, d, s));
+            ready.push((dest, job, d, s, up));
         }
     }
     let recorded = !ready.is_empty()
@@ -554,7 +805,7 @@ pub fn seen(list: usize, count_of: u32, descs: u64, rehydrate: bool) {
                 return false;
             };
             uav_barrier(&l);
-            for (_, job, d, s) in &ready {
+            for (_, job, d, s, _) in &ready {
                 record_one(&l, job, d.1, s.1);
             }
             uav_barrier(&l);
@@ -564,25 +815,36 @@ pub fn seen(list: usize, count_of: u32, descs: u64, rehydrate: bool) {
     {
         let mut guard = lock();
         let h = host_of(&mut guard);
-        for (dest, job, d, s) in ready {
+        for (dest, job, d, s, up) in ready {
             if !recorded {
                 h.dests.give(d.0);
                 h.scratch.give(s.0);
+                if let Some(u) = up {
+                    h.uploads.give(u);
+                }
                 count(NO_LIST, 1);
                 continue;
             }
             count(if rehydrate { REHYDRATED } else { BUILT }, 1);
             count(GEOMETRIES, job.descs.len() as u64);
             count(TRIANGLES, job.triangles);
+            count(DECODED, job.decoded);
+            count(UPLOADED, job.upload_bytes());
             gone.push(Lent {
                 range: s.0,
-                scratch: true,
+                which: Which::Scratch,
             });
+            if let Some(u) = up {
+                gone.push(Lent {
+                    range: u,
+                    which: Which::Upload,
+                });
+            }
             if let Some(range) = h.standing.insert(dest, d.0) {
                 count(REPLACED, 1);
                 gone.push(Lent {
                     range,
-                    scratch: false,
+                    which: Which::Dest,
                 });
             }
         }
@@ -606,15 +868,16 @@ fn report() {
     {
         return;
     }
-    let (standing, used, dests, scratch_used, scratch) = {
+    let (standing, used, dests, scratch_used, scratch, uploads) = {
         let guard = lock();
-        guard.as_ref().map_or((0, 0, 0, 0, 0), |h| {
+        guard.as_ref().map_or((0, 0, 0, 0, 0, 0), |h| {
             (
                 h.standing.len(),
                 h.dests.used(),
                 h.dests.bytes(),
                 h.scratch.used(),
                 h.scratch.bytes(),
+                h.uploads.bytes(),
             )
         })
     };
@@ -624,15 +887,20 @@ fn report() {
         built = c[BUILT],
         rehydrated = c[REHYDRATED],
         geometries = c[GEOMETRIES],
+        decoded = c[DECODED],
         triangles = c[TRIANGLES],
         standing,
         structures_mb = mb(used),
         structure_buffers_mb = mb(dests),
         scratch_mb = mb(scratch_used),
         scratch_buffers_mb = mb(scratch),
+        upload_buffers_mb = mb(uploads),
+        uploaded_mb = mb(c[UPLOADED]),
+        reading_and_decoding_ms = c[PLAN_US] / 1000,
         left_top = c[TOP],
         left_update = c[UPDATES],
-        left_packed = c[PACKED],
+        left_undecodable = c[UNDECODABLE],
+        left_invalid = c[INVALID],
         left_refused = c[REFUSED],
         left_not_seen_by_card = c[NOT_SEEN],
         left_unaligned = c[UNALIGNED],
@@ -657,14 +925,16 @@ fn capture_dir() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
-/// Bottom levels captured at most, their bytes at most, and one's at most.
-const CAPTURE_MOST: u64 = 200;
+/// Bottom levels captured at most, their bytes at most, and one buffer's
+/// (or one level's) at most.
+const CAPTURE_MOST: u64 = 300;
 const CAPTURE_BYTES: u64 = 256 << 20;
 const CAPTURE_ONE: u64 = 32 << 20;
 static CAPTURED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Writes the bottom level of the inputs at `inputs`, with its buffers'
-/// bytes as the title memory holds them now, when the host would build it.
+/// bytes as the title memory holds them now (packed and quantised ones as
+/// they are), when the host would read them all.
 fn capture(inputs: u64) {
     if CAPTURED[0].load(Relaxed) >= CAPTURE_MOST || CAPTURED[1].load(Relaxed) >= CAPTURE_BYTES {
         return;
@@ -681,38 +951,18 @@ fn capture(inputs: u64) {
     let mut geometries = Vec::new();
     let mut bytes = 0;
     for i in 0..u64::from(h.count) {
-        let g = h.descs + i * 56;
-        let (Ok(geometry), Some(titles)) = (geometry(g), buffers(g)) else {
+        let Ok((g, raw)) = take_geometry(h.descs + i * 56, true) else {
             return;
         };
-        if packed(&geometry) || host_geometry(&geometry, PRESENT).is_err() {
-            return;
-        }
-        let Some(lens) = lengths(&geometry) else {
-            return;
-        };
-        bytes += lens.iter().sum::<u64>();
+        let blobs = raw.map(|b| match b {
+            Buffer::Bytes(b) => b,
+            _ => Vec::new(),
+        });
+        bytes += blobs.iter().map(|b| b.len() as u64).sum::<u64>();
         if bytes > CAPTURE_ONE {
             return;
         }
-        let mut blobs: [Vec<u8>; 3] = Default::default();
-        for k in 0..3 {
-            if lens[k] == 0 {
-                continue;
-            }
-            let mut blob = vec![0u8; lens[k] as usize];
-            // SAFETY: a buffer of `len` bytes; the title address is read
-            // with faults caught.
-            if titles[k] == 0
-                || !unsafe {
-                    crate::safecopy::read_wc(blob.as_mut_ptr(), titles[k] as *const u8, blob.len())
-                }
-            {
-                return;
-            }
-            blobs[k] = blob;
-        }
-        geometries.push((geometry, blobs));
+        geometries.push((g, blobs));
     }
     let n = CAPTURED[0].fetch_add(1, Relaxed);
     if n >= CAPTURE_MOST {
@@ -728,8 +978,9 @@ fn capture(inputs: u64) {
 const MAGIC: &[u8; 4] = b"VRT1";
 
 /// A captured bottom level: `VRT1`, flags, count, then each geometry's
-/// fields and its transform's, index buffer's and vertex buffer's bytes
-/// (each a length, then the bytes; little-endian).
+/// fields (its transform and corner swap in bits 0 and 1 of one word) and
+/// its transform's, index buffer's and vertex buffer's bytes (each a
+/// length, then the bytes; little-endian).
 pub(crate) fn encode(flags: u32, geometries: &[(Geometry, [Vec<u8>; 3])]) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.extend(flags.to_le_bytes());
@@ -741,7 +992,7 @@ pub(crate) fn encode(flags: u32, geometries: &[(Geometry, [Vec<u8>; 3])]) -> Vec
             g.vertex_format,
             g.indices,
             g.vertices,
-            u32::from(g.transform),
+            u32::from(g.transform) | u32::from(g.swap) << 1,
         ] {
             out.extend(v.to_le_bytes());
         }
@@ -791,7 +1042,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Captured> {
                 vertex_format: v[2],
                 indices: v[3],
                 vertices: v[4],
-                transform: v[5] != 0,
+                transform: v[5] & 1 != 0,
+                swap: v[5] & 2 != 0,
                 stride,
             },
             blobs,
@@ -813,6 +1065,7 @@ mod tests {
             indices: 6,
             vertices: 4,
             stride: 16,
+            swap: false,
         }
     }
 
@@ -851,7 +1104,7 @@ mod tests {
         assert_eq!(lengths(&none), Some([0, 12, 0]));
         assert_eq!(
             lengths(&Geometry {
-                index_format: 53,
+                index_format: 99,
                 ..plain()
             }),
             None
@@ -859,32 +1112,92 @@ mod tests {
     }
 
     #[test]
-    fn the_host_builds_from_the_cards_addresses_and_leaves_out_what_needs_decoding() {
-        let p = Placed {
-            g: plain(),
-            at: [0, 0x1000, 0x2000],
-        };
-        let d = host_desc(&p).unwrap();
+    fn the_host_builds_from_the_cards_addresses() {
+        let raw = [Buffer::None, Buffer::Card(0x1000), Buffer::Card(0x2000)];
+        let r = prepare(&plain(), raw).unwrap();
         // SAFETY: a triangles description, made above.
-        let t = unsafe { d.Anonymous.Triangles };
+        let t = unsafe { r.desc.Anonymous.Triangles };
         assert_eq!(
             (t.IndexBuffer, t.VertexBuffer.StartAddress),
             (0x1000, 0x2000)
         );
         assert_eq!((t.IndexCount, t.VertexCount, t.Transform3x4), (6, 4, 0));
-        let odd = Placed {
-            g: plain(),
-            at: [0, 0x1001, 0x2000],
+        assert!(r.uploads.iter().all(Option::is_none));
+        let odd = [Buffer::None, Buffer::Card(0x1001), Buffer::Card(0x2000)];
+        assert_eq!(prepare(&plain(), odd).err(), Some(Skip::Unaligned));
+    }
+
+    /// A packed index buffer of one block at base 0 and two triangles.
+    fn packed(corners: [[u32; 3]; 2]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(1u32.to_le_bytes());
+        b.extend(2u32.to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        b.extend([0u8; 16]);
+        for c in corners {
+            b.extend((c[0] | c[1] << 7 | c[2] << 14).to_le_bytes());
+        }
+        for v in [0u16, 1, 2, 3] {
+            b.extend(v.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn packed_indices_are_decoded_and_checked_against_the_vertices() {
+        let g = Geometry {
+            index_format: 53,
+            swap: true,
+            ..plain()
         };
-        assert_eq!(host_desc(&odd).err(), Some(Skip::Unaligned));
-        let packed = Placed {
-            g: Geometry {
-                index_format: 53,
-                ..plain()
-            },
-            at: [0, 0x1000, 0x2000],
+        let raw = |b: Vec<u8>| [Buffer::None, Buffer::Bytes(b), Buffer::Card(0x2000)];
+        let r = prepare(&g, raw(packed([[0, 1, 2], [2, 1, 3]]))).unwrap();
+        assert!(r.decoded);
+        let want: Vec<u8> = [2u16, 1, 0, 3, 1, 2]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        assert_eq!(r.uploads[1].as_deref(), Some(&want[..]));
+        // SAFETY: a triangles description, made above.
+        let t = unsafe { r.desc.Anonymous.Triangles };
+        assert_eq!((t.IndexBuffer, t.IndexCount), (0, 6));
+        let few = Geometry { vertices: 3, ..g };
+        assert_eq!(
+            prepare(&few, raw(packed([[0, 1, 2], [2, 1, 3]]))).err(),
+            Some(Skip::Invalid)
+        );
+        let cut = packed([[0, 1, 2], [2, 1, 3]])[..40].to_vec();
+        assert_eq!(prepare(&g, raw(cut)).err(), Some(Skip::Undecodable));
+        let on_card = [Buffer::None, Buffer::Card(0x1000), Buffer::Card(0x2000)];
+        assert_eq!(prepare(&g, on_card).err(), Some(Skip::Undecodable));
+    }
+
+    #[test]
+    fn quantised_positions_are_decoded_to_three_floats() {
+        let g = Geometry {
+            vertex_format: 16,
+            vertices: 1,
+            index_format: 0,
+            indices: 0,
+            stride: 8,
+            ..plain()
         };
-        assert_eq!(host_desc(&packed).err(), Some(Skip::Packed));
+        let mut b = vec![0u8; 32];
+        b[12..16].copy_from_slice(&2u32.to_le_bytes());
+        for (i, f) in [1.0f32, 1.0, 1.0].iter().enumerate() {
+            b[16 + 4 * i..20 + 4 * i].copy_from_slice(&f.to_bits().to_le_bytes());
+        }
+        b.extend((5u32 << 8).to_le_bytes());
+        b.extend((9u32 << 16).to_le_bytes());
+        let r = prepare(&g, [Buffer::None, Buffer::None, Buffer::Bytes(b)]).unwrap();
+        let want: Vec<u8> = [5.0f32, 0.0, 9.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        assert_eq!(r.uploads[2].as_deref(), Some(&want[..]));
+        // SAFETY: a triangles description, made above.
+        let t = unsafe { r.desc.Anonymous.Triangles };
+        assert_eq!(t.VertexBuffer.StrideInBytes, 12);
     }
 
     #[test]
@@ -912,18 +1225,90 @@ mod tests {
     #[test]
     fn a_capture_reads_back_as_written() {
         let blobs = [vec![], vec![1, 2, 3, 4], vec![9; 60]];
-        let bytes = encode(2, &[(plain(), blobs.clone())]);
+        let g = Geometry {
+            swap: true,
+            transform: true,
+            ..plain()
+        };
+        let bytes = encode(2, &[(g, blobs.clone())]);
         let (flags, back) = decode(&bytes).unwrap();
         assert_eq!(flags, 2);
-        assert_eq!(back, vec![(plain(), blobs)]);
+        assert_eq!(back, vec![(g, blobs)]);
         assert!(decode(&bytes[..bytes.len() - 1]).is_none());
         assert!(decode(b"VRT0").is_none());
     }
 
+    /// What the probe saw of the captures' decoded geometries.
+    #[derive(Default, Debug)]
+    struct Seen {
+        packed: u64,
+        quantised: u64,
+        /// Packed buffers whose triangle dwords are fewer than the
+        /// geometry's triangles (the rest become 0 0 0).
+        short_of_triangles: u64,
+        degenerate: u64,
+        triangles: u64,
+        unused_vertices: u64,
+        vertices: u64,
+        /// Quantised positions outside the box their header allows.
+        outside_box: u64,
+        low: [f32; 3],
+        high: [f32; 3],
+    }
+
+    impl Seen {
+        fn look(&mut self, g: &Geometry, blobs: &[Vec<u8>; 3], ready: &Ready) {
+            let indices: Option<Vec<u32>> = ready.uploads[1].as_ref().map(|b| {
+                b.chunks_exact(2)
+                    .map(|c| u32::from(u16::from_le_bytes([c[0], c[1]])))
+                    .collect()
+            });
+            if g.index_format == 53 {
+                self.packed += 1;
+                let words = u32::from_le_bytes(blobs[1][4..8].try_into().unwrap());
+                self.short_of_triangles += u64::from(words < g.indices / 3);
+            }
+            if let Some(ix) = indices.filter(|_| g.index_format == 53) {
+                let mut used = vec![false; g.vertices as usize];
+                for t in ix.chunks_exact(3) {
+                    self.triangles += 1;
+                    self.degenerate += u64::from(t[0] == t[1] || t[1] == t[2] || t[0] == t[2]);
+                    for &i in t {
+                        used[i as usize] = true;
+                    }
+                }
+                self.vertices += u64::from(g.vertices);
+                self.unused_vertices += used.iter().filter(|u| !**u).count() as u64;
+            }
+            if g.vertex_format == 16
+                && let Some(b) = &ready.uploads[2]
+            {
+                self.quantised += 1;
+                let (low, high) = decode::header_box(&blobs[2]).unwrap();
+                for p in b.chunks_exact(12) {
+                    let p: [f32; 3] = std::array::from_fn(|i| {
+                        f32::from_le_bytes(p[4 * i..4 * i + 4].try_into().unwrap())
+                    });
+                    let slack = |i: usize| 1e-3 * (high[i] - low[i]).abs().max(1.0);
+                    self.outside_box += u64::from(
+                        (0..3).any(|i| p[i] < low[i] - slack(i) || p[i] > high[i] + slack(i)),
+                    );
+                    for i in 0..3 {
+                        self.low[i] = self.low[i].min(p[i]);
+                        self.high[i] = self.high[i].max(p[i]);
+                    }
+                }
+            }
+        }
+    }
+
     /// Builds the bottom levels a run captured (`VICTORY_HOST_RT_CAPTURE`)
     /// on the PC's GPU with this module's code: each from its buffers'
-    /// bytes in an upload buffer, 16 to a submission, and each one's size
-    /// as the card tells it afterwards.
+    /// bytes, uploaded (packed and quantised ones decoded as in the game),
+    /// 16 to a submission, and each one's size as the card tells it
+    /// afterwards. The decoded ones are looked at: indices against the
+    /// vertices and the packed header's triangle count, positions against
+    /// the box their header allows.
     #[test]
     #[ignore = "needs the PC's GPU and a capture: VICTORY_HOST_RT_PROBE=<dir>"]
     fn probe_builds_captured_bottom_levels() {
@@ -942,6 +1327,12 @@ mod tests {
         unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
         let device = device.unwrap();
         let d5: ID3D12Device5 = device.cast().unwrap();
+        let mut seen = Seen {
+            low: [f32::MAX; 3],
+            high: [f32::MIN; 3],
+            ..Default::default()
+        };
+        let mut why: BTreeMap<String, u64> = BTreeMap::new();
         // SAFETY: plain object creation and use of one list on one thread;
         // every buffer named lives until the fence says the card is done.
         unsafe {
@@ -963,8 +1354,13 @@ mod tests {
                 DEST_MOST,
             );
             let mut scratch = Arena::new(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, SCRATCH_MOST);
+            let mut uploads = Arena::uploads(1 << 30);
             let n = files.len().max(1) as u64;
-            let post = buffer(&device, 8 * n, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
+            let (post, _) = {
+                let mut posts = Arena::new(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 1 << 30);
+                let (r, _) = posts.take(&device, 8 * n).unwrap();
+                (posts.buffer(r).unwrap().clone(), posts)
+            };
             let readback = {
                 let heap = D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_READBACK,
@@ -989,81 +1385,50 @@ mod tests {
                 queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
                 fenced += 1;
                 queue.Signal(&fence, fenced).unwrap();
-                fence.SetEventOnCompletion(fenced, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                fence
+                    .SetEventOnCompletion(fenced, windows::Win32::Foundation::HANDLE::default())
+                    .unwrap();
                 allocator.Reset().unwrap();
                 list.Reset(&allocator, None).unwrap();
             };
-            let (mut built, mut left, mut geometries, mut triangles, mut host_bytes) =
-                (0u64, 0u64, 0u64, 0u64, 0u64);
+            let (mut built, mut left, mut geometries, mut decoded, mut triangles, mut host_bytes) =
+                (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
             let mut held = Vec::new();
             let mut ms = 0f64;
-            let mut batch_ms = std::time::Instant::now();
+            let mut batch = std::time::Instant::now();
             for (i, path) in files.iter().enumerate() {
                 let (flags, captured) = decode(&std::fs::read(path).unwrap()).unwrap();
-                let total: u64 = captured
-                    .iter()
-                    .flat_map(|(_, b)| b.iter().map(|b| (b.len() as u64).next_multiple_of(ALIGN)))
-                    .sum();
-                let upload = {
-                    let heap = D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_UPLOAD,
-                        ..Default::default()
-                    };
-                    let mut out: Option<ID3D12Resource> = None;
-                    device
-                        .CreateCommittedResource(
-                            &heap,
-                            D3D12_HEAP_FLAG_NONE,
-                            &buffer_desc(total.max(ALIGN), D3D12_RESOURCE_FLAG_NONE),
-                            D3D12_RESOURCE_STATE_GENERIC_READ,
-                            None,
-                            &mut out,
-                        )
-                        .unwrap();
-                    out.unwrap()
-                };
-                let base = upload.GetGPUVirtualAddress();
-                let mut cpu = std::ptr::null_mut();
-                upload.Map(0, None, Some(&mut cpu)).unwrap();
-                let mut offset = 0u64;
-                let mut descs = Vec::new();
+                let mut job = Job::new(flags);
                 let mut refused = None;
                 for (g, blobs) in &captured {
-                    let mut at = [0u64; 3];
-                    for k in 0..3 {
-                        if blobs[k].is_empty() {
-                            continue;
+                    let raw = blobs.clone().map(|b| {
+                        if b.is_empty() {
+                            Buffer::None
+                        } else {
+                            Buffer::Bytes(b)
                         }
-                        std::ptr::copy_nonoverlapping(
-                            blobs[k].as_ptr(),
-                            cpu.cast::<u8>().add(offset as usize),
-                            blobs[k].len(),
-                        );
-                        at[k] = base + offset;
-                        offset += (blobs[k].len() as u64).next_multiple_of(ALIGN);
-                    }
-                    match host_desc(&Placed { g: *g, at }) {
-                        Ok(d) => descs.push(d),
+                    });
+                    match prepare(g, raw) {
+                        Ok(ready) => {
+                            seen.look(g, blobs, &ready);
+                            job.add(g, ready);
+                        }
                         Err(e) => refused = Some(e),
                     }
-                    triangles += triangles_of(g);
                 }
-                upload.Unmap(0, None);
                 if let Some(e) = refused {
-                    println!("{}: left out: {e:?}", path.display());
+                    *why.entry(format!("{e:?}")).or_default() += 1;
                     left += 1;
                     continue;
                 }
-                geometries += descs.len() as u64;
-                let job = Job {
-                    flags,
-                    descs,
-                    triangles: 0,
-                };
+                geometries += job.descs.len() as u64;
+                decoded += job.decoded;
+                triangles += job.triangles;
+                let up = job.upload(&device, &mut uploads).unwrap();
                 let [result, need] = sizes(&d5, &job);
                 let (Some(d), Some(s)) = (dests.take(&device, result), scratch.take(&device, need))
                 else {
-                    println!("{}: no room ({result} + {need} bytes)", path.display());
+                    *why.entry("no room".into()).or_default() += 1;
                     left += 1;
                     continue;
                 };
@@ -1075,15 +1440,18 @@ mod tests {
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
                 };
                 list.EmitRaytracingAccelerationStructurePostbuildInfo(&info, &[d.1]);
-                held.push((upload, s.0));
+                held.push((s.0, up));
                 built += 1;
                 if held.len() == 16 {
                     wait(&list);
-                    ms += batch_ms.elapsed().as_secs_f64() * 1e3;
-                    for (_, s) in held.drain(..) {
+                    ms += batch.elapsed().as_secs_f64() * 1e3;
+                    for (s, up) in held.drain(..) {
                         scratch.give(s);
+                        if let Some(u) = up {
+                            uploads.give(u);
+                        }
                     }
-                    batch_ms = std::time::Instant::now();
+                    batch = std::time::Instant::now();
                 }
             }
             list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -1100,29 +1468,26 @@ mod tests {
             }]);
             list.CopyBufferRegion(&readback, 0, &post, 0, 8 * n);
             wait(&list);
-            ms += batch_ms.elapsed().as_secs_f64() * 1e3;
-            drop(held);
+            ms += batch.elapsed().as_secs_f64() * 1e3;
             let removed = device.GetDeviceRemovedReason();
             let mut cpu = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut cpu)).unwrap();
-            let sizes_back = std::slice::from_raw_parts(cpu.cast::<u64>(), n as usize).to_vec();
+            let told = std::slice::from_raw_parts(cpu.cast::<u64>(), n as usize).to_vec();
             readback.Unmap(0, None);
-            let zero = sizes_back
-                .iter()
-                .take(files.len())
-                .filter(|&&s| s == 0)
-                .count() as u64;
-            let told: u64 = sizes_back.iter().sum();
+            let zero = told.iter().take(files.len()).filter(|&&s| s == 0).count() as u64;
             println!(
-                "probe: {} files, built {built}, left out {left}, geometries {geometries}, triangles {triangles}, \
-                 host bytes {} MB (as the card tells: {} MB), size 0 told {zero} (left out ones count too), \
-                 {ms:.1} ms with uploads and waits, structure buffers {} MB, scratch buffers {} MB, removed {removed:?}",
+                "probe: {} files, built {built}, left out {left} {why:?}, geometries {geometries} \
+                 (decoded {decoded}), triangles {triangles}, host {} MB (as the card tells: {} MB), \
+                 size 0 told {zero} (left out ones count too), {ms:.1} ms with uploads and waits, \
+                 structure buffers {} MB, scratch buffers {} MB, upload buffers {} MB, removed {removed:?}",
                 files.len(),
                 host_bytes >> 20,
-                told >> 20,
+                told.iter().sum::<u64>() >> 20,
                 dests.bytes() >> 20,
                 scratch.bytes() >> 20,
+                uploads.bytes() >> 20,
             );
+            println!("probe: decoded geometries: {seen:?}");
             assert!(removed.is_ok());
             assert!(built > 0);
             assert_eq!(zero, left);
