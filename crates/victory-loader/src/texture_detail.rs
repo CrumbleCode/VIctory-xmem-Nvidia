@@ -56,6 +56,30 @@ pub fn pick(x: f32, thresholds: &[f32], drop: u32) -> u32 {
 
 #[cfg(windows)]
 static DROP: AtomicU32 = AtomicU32::new(0);
+/// Calls by the title's own band (0 to 3), before the drop.
+#[cfg(windows)]
+static BANDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(windows)]
+fn count(title_band: u32) {
+    BANDS[title_band.min(3) as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Every 10 s: how many bands the title asked for, by its own band.
+#[cfg(windows)]
+fn report() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let b: Vec<u64> = BANDS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            band0 = b[0],
+            band1 = b[1],
+            band2 = b[2],
+            band3 = b[3],
+            "texture detail: bands the title picked since the start, by its own band (3 the finest)"
+        );
+    }
+}
 
 /// In place of the title's band choice.
 #[cfg(windows)]
@@ -63,11 +87,14 @@ unsafe extern "system" fn band(d2: f32, thresholds: *const f32, n: u32, scale: f
     let drop = DROP.load(Ordering::Relaxed);
     if n == 0 {
         // With none the title reads nothing (the pointer need not be one).
+        count(pick(0.0, &[], 0));
         return pick(0.0, &[], drop);
     }
     // SAFETY: the title's `n` thresholds, as the function replaced reads them.
     let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-    pick(d2 * scale, thresholds, drop)
+    let own = pick(d2 * scale, thresholds, 0);
+    count(own);
+    own.saturating_sub(drop)
 }
 
 /// Replaces the band choice so that streamed textures are asked for `drop`
@@ -108,6 +135,7 @@ pub unsafe fn apply(base: usize, size: usize, drop: u32) {
         std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
         VirtualProtect(at as *const _, jump.len(), old, &mut old);
     }
+    let _ = std::thread::Builder::new().name("texture detail report".into()).spawn(report);
     tracing::info!(
         site = format_args!("{BAND_CHOICE:#x}"),
         levels = drop,
