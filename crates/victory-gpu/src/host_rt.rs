@@ -1,9 +1,9 @@
 //! Host ray-tracing structures, step 1 (`VICTORY_HOST_RT=1`, off by
 //! default): the bottom levels the title builds whole or rehydrates are
 //! built a second time by the host device, from the same geometries, into
-//! memory of its own. The call still goes to the DLL as before, and nothing
-//! reads the host's structures yet: no top levels and no rays (the later
-//! steps of the plan). What this step shows is what building them costs:
+//! memory of its own, and so are its top levels. The call still goes to the
+//! DLL as before, and nothing reads the host's structures yet: no ray finds
+//! them (the later steps of the plan). What this step shows is what building them costs:
 //! time on the card, memory on it, and whether the driver takes it.
 //!
 //! **What is built.** A bottom level of triangle geometries. Their buffers
@@ -13,9 +13,18 @@
 //! quantised positions (format 16). The bytes are read at the title's call,
 //! as the title memory holds them then. A decoded index past the vertex
 //! count, or a position that is not finite, leaves the structure out
-//! (counted). Counted and left to the DLL alone:
-//! - updates: the host's structure stays as it was last built;
-//! - top levels.
+//! (counted). Updates of bottom levels are counted and left to the DLL
+//! alone: the host's structure stays as it was last built.
+//!
+//! **Top levels** (`VICTORY_HOST_RT_TOPS=0`: not built). The title has
+//! written a top level's instances by its call, naming its bottom levels.
+//! They are read there and made the host's ([`instances::translate`]):
+//! each names the host's bottom level that stands at that address now, and
+//! one the host has none for gets mask 0. The top levels are built after
+//! the call's bottom levels, behind a barrier, one host top level per title
+//! destination; an update is built whole. A bottom level built in another
+//! list that the card runs later is not there yet when the top level is
+//! built, which would only matter to rays.
 //!
 //! The builds are recorded on the host list behind the title's list, at the
 //! title's call, between two barriers ([`crate::external::record`]).
@@ -601,6 +610,13 @@ impl Arena {
         }
     }
 
+    /// The host address of range `r`.
+    pub(crate) fn gpu(&self, r: Range) -> u64 {
+        self.chunks
+            .get(r.chunk as usize)
+            .map_or(0, |c| c.gpu + r.at)
+    }
+
     pub(crate) fn give(&mut self, r: Range) {
         if let Some(c) = self.chunks.get_mut(r.chunk as usize) {
             c.spaces.give(r.at, r.len);
@@ -682,6 +698,8 @@ struct Host {
     scratch: Arena,
     uploads: Arena,
     standing: HashMap<u64, Range>,
+    /// The host's top levels, by the title's top level's destination.
+    tops: HashMap<u64, Range>,
 }
 
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
@@ -699,6 +717,7 @@ fn host_of(guard: &mut Option<Host>) -> &mut Host {
         scratch: Arena::new(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, SCRATCH_MOST),
         uploads: Arena::uploads(UPLOAD_MOST),
         standing: HashMap::new(),
+        tops: HashMap::new(),
     })
 }
 
@@ -749,7 +768,21 @@ const INVALID: usize = 15;
 const DECODED: usize = 16;
 const PLAN_US: usize = 17;
 const UPLOADED: usize = 18;
-static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+const TOPS_BUILT: usize = 19;
+const INSTANCES: usize = 20;
+const INSTANCES_MISSING: usize = 21;
+const TOPS_REPLACED: usize = 22;
+const TOPS_UNREAD: usize = 23;
+static COUNTS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+
+/// Instances of one top level the host builds at most (16 MB of them).
+const MOST_INSTANCES: u32 = 1 << 18;
+
+/// Whether `=1` builds top levels too (`VICTORY_HOST_RT_TOPS=0`: not).
+fn tops_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_RT_TOPS").is_none_or(|v| v != "0"))
+}
 
 fn count(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Relaxed);
@@ -800,8 +833,10 @@ pub fn seen(list: usize, count_of: u32, descs: u64, rehydrate: bool) {
     let started = std::time::Instant::now();
     let mut jobs = Vec::new();
     let mut dropped = Vec::new();
+    let mut tops = Vec::new();
     each(&mut |dest, inputs| match plan(inputs) {
         Ok(job) => jobs.push((dest, job)),
+        Err(Skip::Top) if tops_on() && !rehydrate => tops.push((dest, inputs)),
         Err(skip) => {
             skipped(skip);
             // A structure the title builds anew where the host's stood,
@@ -900,10 +935,122 @@ pub fn seen(list: usize, count_of: u32, descs: u64, rehydrate: bool) {
             }
         }
     }
+    if !tops.is_empty() {
+        build_tops(list, &device, tops, &mut gone);
+    }
     for lent in gone {
         crate::host::retire(lent);
     }
     report();
+}
+
+/// The top levels of one build call (destination, inputs), built by the
+/// host after the call's bottom levels, behind a barrier, from the title's
+/// instances as they are at its call ([`instances::translate`] against the
+/// bottom levels standing now). One host top level per title destination;
+/// the one before is given back through `gone`. An update is built whole.
+fn build_tops(list: usize, device: &ID3D12Device5, tops: Vec<(u64, u64)>, gone: &mut Vec<Lent>) {
+    let mut read_ones = Vec::new();
+    for (dest, inputs) in tops {
+        let Ok(h) = header(inputs) else {
+            skipped(Skip::Refused(Refusal::Unreadable));
+            continue;
+        };
+        if h.count > MOST_INSTANCES {
+            skipped(Skip::Empty);
+            continue;
+        }
+        let src = if h.count == 0 {
+            Vec::new()
+        } else {
+            let Some(src) = read_title(h.descs, u64::from(h.count) * INSTANCE as u64) else {
+                count(TOPS_UNREAD, 1);
+                continue;
+            };
+            src
+        };
+        read_ones.push((dest, h.flags & !UPDATE, h.count, src));
+    }
+    let mut ready = Vec::new();
+    {
+        let mut guard = lock();
+        let h = host_of(&mut guard);
+        for (dest, flags, n, src) in read_ones {
+            let (translated, missing) =
+                instances::translate(&src, |at| h.standing.get(&at).map(|r| h.dests.gpu(*r)));
+            let [result, scratch] = top_sizes(device, flags, n);
+            if result == 0 {
+                skipped(Skip::Refused(Refusal::Layout));
+                continue;
+            }
+            let up = if translated.is_empty() {
+                None
+            } else {
+                let Some(u) = h.uploads.take(device, translated.len() as u64) else {
+                    count(NO_ROOM, 1);
+                    continue;
+                };
+                h.uploads.write(u.0, 0, &translated);
+                Some(u)
+            };
+            let Some(d) = h.dests.take(device, result) else {
+                up.map(|u| h.uploads.give(u.0));
+                count(NO_ROOM, 1);
+                continue;
+            };
+            let Some(s) = h.scratch.take(device, scratch) else {
+                up.map(|u| h.uploads.give(u.0));
+                h.dests.give(d.0);
+                count(NO_ROOM, 1);
+                continue;
+            };
+            ready.push((dest, flags, n, missing, d, s, up));
+        }
+    }
+    let recorded = !ready.is_empty()
+        && crate::external::record(list as crate::object::This, |rec| {
+            let Ok(l) = rec.commands().cast::<ID3D12GraphicsCommandList4>() else {
+                return false;
+            };
+            uav_barrier(&l);
+            for &(_, flags, n, _, d, s, up) in &ready {
+                record_top(&l, flags, n, up.map_or(0, |u| u.1), d.1, s.1);
+            }
+            uav_barrier(&l);
+            true
+        })
+        .unwrap_or(false);
+    let mut guard = lock();
+    let h = host_of(&mut guard);
+    for (dest, _, n, missing, d, s, up) in ready {
+        if !recorded {
+            h.dests.give(d.0);
+            h.scratch.give(s.0);
+            up.map(|u| h.uploads.give(u.0));
+            count(NO_LIST, 1);
+            continue;
+        }
+        count(TOPS_BUILT, 1);
+        count(INSTANCES, u64::from(n));
+        count(INSTANCES_MISSING, missing);
+        gone.push(Lent {
+            range: s.0,
+            which: Which::Scratch,
+        });
+        if let Some(u) = up {
+            gone.push(Lent {
+                range: u.0,
+                which: Which::Upload,
+            });
+        }
+        if let Some(range) = h.tops.insert(dest, d.0) {
+            count(TOPS_REPLACED, 1);
+            gone.push(Lent {
+                range,
+                which: Which::Dest,
+            });
+        }
+    }
 }
 
 /// Every 10 s: what the host built, what it left out and why, and its
@@ -919,11 +1066,12 @@ fn report() {
     {
         return;
     }
-    let (standing, used, dests, scratch_used, scratch, uploads) = {
+    let (standing, tops, used, dests, scratch_used, scratch, uploads) = {
         let guard = lock();
-        guard.as_ref().map_or((0, 0, 0, 0, 0, 0), |h| {
+        guard.as_ref().map_or((0, 0, 0, 0, 0, 0, 0), |h| {
             (
                 h.standing.len(),
+                h.tops.len(),
                 h.dests.used(),
                 h.dests.bytes(),
                 h.scratch.used(),
@@ -941,6 +1089,12 @@ fn report() {
         decoded = c[DECODED],
         triangles = c[TRIANGLES],
         standing,
+        tops_built = c[TOPS_BUILT],
+        tops_standing = tops,
+        tops_replaced = c[TOPS_REPLACED],
+        tops_unread = c[TOPS_UNREAD],
+        instances = c[INSTANCES],
+        instances_without_host_bottom = c[INSTANCES_MISSING],
         structures_mb = mb(used),
         structure_buffers_mb = mb(dests),
         scratch_mb = mb(scratch_used),
