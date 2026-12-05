@@ -2509,6 +2509,73 @@ fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
     }
 }
 
+/// With the card guard reporting or on (`VICTORY_CARD_GUARD`), every 10 s while blocks are waited out: what
+/// still stays in them, by why [`move_out`] leaves it there
+/// (MiB): textures it would move, ones the title does not fill (targets, depth, unordered access), ones not
+/// placed in title memory, ones the card wrote into, ones with a twin, ones whose copy was busy; and what no
+/// texture of the table holds (pieces of copies let go that are still referenced, or of twins). For finding
+/// why waited-out blocks are not given back (VICTORY_POOL_MOVE / VICTORY_POOL_SHRINK).
+#[cfg(windows)]
+fn why_kept(
+    waited: &[usize],
+    all: &std::collections::BTreeSet<usize>,
+    blocks: &[Option<crate::pool::Standing>],
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Relaxed) {
+        return;
+    }
+    NEXT.store(now + 10_000, Relaxed);
+    // movable, not filled, not placed, card wrote, twin, busy
+    let mut why = [0u64; 6];
+    for &at in all.iter() {
+        // SAFETY: as in `take_idle` (the caller holds the table).
+        let r = unsafe { &*(at as *const Resource) };
+        let Ok(made) = r.host.made.try_lock() else {
+            why[5] += 1;
+            continue;
+        };
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        let Some(piece) = host.piece.filter(|p| waited.contains(&p.block())) else {
+            continue;
+        };
+        let reason = if !fills(&r.desc) {
+            1
+        } else if !r.host.placed.load(Relaxed) {
+            2
+        } else if crate::texture::host_wrote(at) {
+            3
+        } else if twin.is_some() {
+            4
+        } else {
+            0
+        };
+        why[reason] += piece.bytes();
+    }
+    let staying: u64 = waited
+        .iter()
+        .filter_map(|&b| blocks.get(b).copied().flatten())
+        .map(|b| b.staying())
+        .sum();
+    let held: u64 = why[..5].iter().sum();
+    tracing::info!(
+        blocks = waited.len(),
+        staying_mb = staying >> 20,
+        movable_mb = why[0] >> 20,
+        not_filled_mb = why[1] >> 20,
+        not_placed_mb = why[2] >> 20,
+        card_wrote_mb = why[3] >> 20,
+        twin_mb = why[4] >> 20,
+        busy = why[5],
+        no_texture_mb = staying.saturating_sub(held) >> 20,
+        "texture pool: what stays in the blocks waited out, by why it is not moved"
+    );
+}
+
 #[cfg(windows)]
 fn sole_idle(r: &Resource, made: &Option<Made>, idle_ms: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2790,6 +2857,9 @@ pub(crate) fn let_go_idle() {
             let waited: Vec<usize> = (0..blocks.len()).filter(|&b| fate[b] == Fate::WaitedOut).collect();
             if !waited.is_empty() {
                 move_out(&waited, &all);
+                if crate::guard::mode() != crate::guard::Mode::Off {
+                    why_kept(&waited, &all, &blocks);
+                }
             }
         }
         QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
