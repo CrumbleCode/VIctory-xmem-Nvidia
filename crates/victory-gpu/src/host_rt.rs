@@ -37,6 +37,9 @@
 //! (`VICTORY_HOST_RT_PROBE=<dir>`).
 
 mod decode;
+mod instances;
+
+pub(crate) use instances::{INSTANCE, Kinds, classify};
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -287,6 +290,54 @@ pub(crate) fn record_one(list: &ID3D12GraphicsCommandList4, job: &Job, dest: u64
     // SAFETY: an open list; the descriptions live through the call, the
     // destination, scratch and uploads are ranges of buffers that outlive
     // the list's submission.
+    unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
+}
+
+/// A top level of `count` instances at host address `instances` (64
+/// bytes each, [`instances::translate`]d).
+pub(crate) fn top_inputs(
+    flags: u32,
+    count: u32,
+    instances: u64,
+) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((flags & !UPDATE) as i32),
+        NumDescs: count,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            InstanceDescs: instances,
+        },
+    }
+}
+
+/// The host's sizes of a top level of `count` instances and of its scratch.
+pub(crate) fn top_sizes(device: &ID3D12Device5, flags: u32, count: u32) -> [u64; 2] {
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    let inputs = top_inputs(flags, count, if count > 0 { PRESENT } else { 0 });
+    // SAFETY: the prebuild reads no address.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    [info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes]
+}
+
+/// Records the build of a top level (host addresses).
+pub(crate) fn record_top(
+    list: &ID3D12GraphicsCommandList4,
+    flags: u32,
+    count: u32,
+    instances: u64,
+    dest: u64,
+    scratch: u64,
+) {
+    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+        DestAccelerationStructureData: dest,
+        Inputs: top_inputs(flags, count, instances),
+        SourceAccelerationStructureData: 0,
+        ScratchAccelerationStructureData: scratch,
+    };
+    // SAFETY: an open list; the instances, destination and scratch are
+    // ranges of buffers that outlive the list's submission, and the bottom
+    // levels the instances name were built before a barrier.
     unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
 }
 
@@ -1355,7 +1406,8 @@ mod tests {
             );
             let mut scratch = Arena::new(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, SCRATCH_MOST);
             let mut uploads = Arena::uploads(1 << 30);
-            let n = files.len().max(1) as u64;
+            let n = files.len() as u64 + 1;
+            let mut bottoms: Vec<u64> = Vec::new();
             let (post, _) = {
                 let mut posts = Arena::new(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 1 << 30);
                 let (r, _) = posts.take(&device, 8 * n).unwrap();
@@ -1440,6 +1492,7 @@ mod tests {
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
                 };
                 list.EmitRaytracingAccelerationStructurePostbuildInfo(&info, &[d.1]);
+                bottoms.push(d.1);
                 held.push((s.0, up));
                 built += 1;
                 if held.len() == 16 {
@@ -1454,6 +1507,52 @@ mod tests {
                     batch = std::time::Instant::now();
                 }
             }
+            // A top level over every bottom level built: one instance a
+            // bottom level as the title would write it (a title address
+            // the host's stands for, flags with 0xC0 set), and one more
+            // naming an address where nothing stands.
+            let title = |k: usize| 0x7_0000_0000u64 + 0x1000 * k as u64;
+            let mut src = Vec::new();
+            for k in 0..=bottoms.len() {
+                let mut i = [0u8; instances::INSTANCE];
+                for (row, at) in [0usize, 20, 40].into_iter().enumerate() {
+                    i[at..at + 4].copy_from_slice(&1.0f32.to_le_bytes());
+                    i[12 + 16 * row..16 + 16 * row]
+                        .copy_from_slice(&(4.0 * k as f32).to_le_bytes());
+                }
+                i[51] = 0xFF;
+                i[55] = 0xC0;
+                i[56..].copy_from_slice(&title(k).to_le_bytes());
+                src.extend(i);
+            }
+            let (translated, missing) = instances::translate(&src, |at| {
+                let k = ((at - 0x7_0000_0000) / 0x1000) as usize;
+                bottoms.get(k).copied()
+            });
+            let count = (translated.len() / instances::INSTANCE) as u32;
+            let mut top_job = Job::new(0);
+            top_job.uploads.push((0, 0, translated));
+            top_job
+                .descs
+                .push(D3D12_RAYTRACING_GEOMETRY_DESC::default());
+            let up = top_job.upload(&device, &mut uploads).unwrap().unwrap();
+            // SAFETY: the stand-in description took the instances' address.
+            let at = top_job.descs[0].Anonymous.Triangles.Transform3x4;
+            let [result, need] = top_sizes(&d5, 0, count);
+            let (d, s) = (
+                dests.take(&device, result).unwrap(),
+                scratch.take(&device, need).unwrap(),
+            );
+            record_top(&list, 0, count, at, d.1, s.1);
+            uav_barrier(&list);
+            list.EmitRaytracingAccelerationStructurePostbuildInfo(
+                &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: post.GetGPUVirtualAddress() + 8 * (n - 1),
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
+                },
+                &[d.1],
+            );
+            let _ = up;
             list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -1475,6 +1574,14 @@ mod tests {
             let told = std::slice::from_raw_parts(cpu.cast::<u64>(), n as usize).to_vec();
             readback.Unmap(0, None);
             let zero = told.iter().take(files.len()).filter(|&&s| s == 0).count() as u64;
+            let top_size = told[files.len()];
+            println!(
+                "probe: top level of {count} instances ({missing} naming no host bottom level): {} KB as the card tells, prebuild {} KB",
+                top_size >> 10,
+                result >> 10
+            );
+            assert_eq!(missing, 1);
+            assert!(top_size > 0);
             println!(
                 "probe: {} files, built {built}, left out {left} {why:?}, geometries {geometries} \
                  (decoded {decoded}), triangles {triangles}, host {} MB (as the card tells: {} MB), \

@@ -181,7 +181,11 @@ pub(crate) struct Geometry {
 /// The title addresses of a geometry's transform, index buffer and vertex
 /// buffer (0 for none).
 pub(crate) fn buffers(g: u64) -> Option<[u64; 3]> {
-    Some([read::<u64>(g + 8)?, read::<u64>(g + 32)?, read::<u64>(g + 40)?])
+    Some([
+        read::<u64>(g + 8)?,
+        read::<u64>(g + 32)?,
+        read::<u64>(g + 40)?,
+    ])
 }
 
 pub(crate) fn geometry(g: u64) -> Result<Geometry, Refusal> {
@@ -366,6 +370,14 @@ struct Stats {
     updates: u64,
     rehydrates: u64,
     instances: u64,
+    /// Of every eighth top level built, its instances (at most
+    /// [`LOOK_INSTANCES`]) as the title has written them by its call
+    /// (`crate::host_rt` `instances`): top levels looked at, instances
+    /// read, and by kind; top levels whose instances could not be read.
+    tops_looked: u64,
+    tops_unread: u64,
+    looked: u64,
+    looked_kinds: crate::host_rt::Kinds,
     copies: BTreeMap<u32, u64>,
     refused: BTreeMap<Refusal, u64>,
     geometries: u64,
@@ -485,6 +497,9 @@ fn standing(
     if h.top {
         s.builds_top += 1;
         s.instances += u64::from(h.count);
+        if s.builds_top % 8 == 1 && h.count > 0 {
+            look_at_instances(s, h);
+        }
     } else if rehydrated {
         s.rehydrates += 1;
     } else {
@@ -527,6 +542,35 @@ fn standing(
         *low = (*low).min(dest);
         *high = (*high).max(dest + console);
     }
+}
+
+/// Instances read of one top level at most.
+const LOOK_INSTANCES: u32 = 4096;
+
+/// The instances of a top level about to be built, read as they are now,
+/// by what they name: whether the title writes them before its call (the
+/// host could then make its own from them there) or the card does later.
+fn look_at_instances(s: &mut Stats, h: Header) {
+    let n = h.count.min(LOOK_INSTANCES) as usize;
+    let mut src = vec![0u8; n * crate::host_rt::INSTANCE];
+    // SAFETY: a buffer of that many bytes; the title's instances, read with
+    // faults caught.
+    let read = h.descs != 0
+        && unsafe { crate::safecopy::read_wc(src.as_mut_ptr(), h.descs as *const u8, src.len()) };
+    if !read {
+        s.tops_unread += 1;
+        return;
+    }
+    let k = crate::host_rt::classify(&src, |at| s.standing.get(&at).is_some_and(|x| !x.top));
+    s.tops_looked += 1;
+    s.looked += n as u64;
+    let l = &mut s.looked_kinds;
+    l.known += k.known;
+    l.unknown += k.unknown;
+    l.none += k.none;
+    l.zero += k.zero;
+    l.high_flags += k.high_flags;
+    l.masked += k.masked;
 }
 
 /// A build call: `count` descriptions of 80 bytes at `descs` (destination,
@@ -833,6 +877,15 @@ fn report() {
         builds_bottom = s.builds_bottom,
         updates = s.updates,
         instances = s.instances,
+        tops_looked = s.tops_looked,
+        tops_unread = s.tops_unread,
+        instances_looked = s.looked,
+        instances_on_bottoms = s.looked_kinds.known,
+        instances_on_no_bottom = s.looked_kinds.unknown,
+        instances_without_structure = s.looked_kinds.none,
+        instances_all_zero = s.looked_kinds.zero,
+        instances_high_flags = s.looked_kinds.high_flags,
+        instances_mask_0 = s.looked_kinds.masked,
         rehydrate_calls = s.rehydrate_calls,
         rehydrates = s.rehydrates,
         copies_by_mode = %formats(&s.copies),
