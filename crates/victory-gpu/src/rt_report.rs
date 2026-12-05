@@ -348,6 +348,12 @@ struct Stats {
     /// the DLL's sizes): how much of their view the structures span.
     arena_low: u64,
     arena_high: u64,
+    /// The same of the bottom levels' destinations alone, and of the top
+    /// levels'.
+    bottom_low: u64,
+    bottom_high: u64,
+    top_low: u64,
+    top_high: u64,
     walkers: BTreeSet<String>,
     walkers_said: usize,
 }
@@ -390,6 +396,8 @@ fn with<R>(f: impl FnOnce(&mut Stats) -> R) -> R {
     let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
     let r = f(s.get_or_insert_with(|| Stats {
         arena_low: u64::MAX,
+        bottom_low: u64::MAX,
+        top_low: u64::MAX,
         ..Default::default()
     }));
     drop(s);
@@ -476,6 +484,13 @@ fn standing(
     if !rehydrated {
         s.arena_low = s.arena_low.min(dest);
         s.arena_high = s.arena_high.max(dest + console);
+        let (low, high) = if h.top {
+            (&mut s.top_low, &mut s.top_high)
+        } else {
+            (&mut s.bottom_low, &mut s.bottom_high)
+        };
+        *low = (*low).min(dest);
+        *high = (*high).max(dest + console);
     }
 }
 
@@ -612,16 +627,22 @@ fn look_at(base: usize, len: usize) {
         std::thread::sleep(std::time::Duration::from_secs(10));
         // The span the builds take, and every structure built (not
         // rehydrated) since the start by where it lies: (start, end, top).
-        let (low, high, mut built) = {
+        let (low, high, bottom, top, mut built) = {
             let s = STATS.lock().unwrap_or_else(|e| e.into_inner());
-            s.as_ref().map_or((0, 0, Vec::new()), |s| {
+            s.as_ref().map_or((0, 0, (0, 0), (0, 0), Vec::new()), |s| {
                 let built: Vec<(u64, u64, bool)> = s
                     .standing
                     .iter()
                     .filter(|(_, x)| !x.rehydrated)
                     .map(|(&at, x)| (at, at + x.console.max(1), x.top))
                     .collect();
-                (s.arena_low, s.arena_high, built)
+                (
+                    s.arena_low,
+                    s.arena_high,
+                    (s.bottom_low, s.bottom_high),
+                    (s.top_low, s.top_high),
+                    built,
+                )
             })
         };
         built.sort_unstable();
@@ -643,6 +664,9 @@ fn look_at(base: usize, len: usize) {
         let [mut on_bottom, mut on_top, mut other, mut outside] = [0u64; 4];
         let [mut changed_on, mut changed_other, mut changed_outside] = [0u64; 3];
         let [mut failed, mut span] = [0u64; 2];
+        // Of the blocks in the bottom levels' span alone: on no structure,
+        // not all 0, and changed.
+        let [mut bottom_blocks, mut bottom_other, mut bottom_changed] = [0u64; 3];
         let mut examples = Vec::new();
         for (i, seen) in last.iter_mut().enumerate() {
             let at = base + i * BLOCK;
@@ -658,6 +682,12 @@ fn look_at(base: usize, len: usize) {
                 (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
             });
             let structure = if in_span { over(at as u64) } else { None };
+            let in_bottom = (at as u64) < bottom.1 && (at + BLOCK) as u64 > bottom.0;
+            bottom_blocks += u64::from(in_bottom);
+            if in_bottom && structure.is_none() {
+                bottom_other += u64::from(buf.iter().any(|&b| b != 0));
+                bottom_changed += u64::from(!first && sum != *seen);
+            }
             if buf.iter().any(|&b| b != 0) {
                 match (in_span, structure) {
                     (true, Some(false)) => on_bottom += 1,
@@ -688,6 +718,13 @@ fn look_at(base: usize, len: usize) {
             span_from_mb = offset(low),
             span_to_mb = offset(high),
             span_blocks = span,
+            bottom_from_mb = offset(bottom.0),
+            bottom_to_mb = offset(bottom.1),
+            top_from_mb = offset(top.0),
+            top_to_mb = offset(top.1),
+            bottom_blocks,
+            written_other_in_bottom = bottom_other,
+            changed_other_in_bottom = bottom_changed,
             structures = built.len(),
             written_on_bottom = on_bottom,
             written_on_top = on_top,
