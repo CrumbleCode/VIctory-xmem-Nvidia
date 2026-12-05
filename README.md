@@ -229,6 +229,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `MUTE=1` | No sound |
 | `AUTO_ENTER=1` | Pass the account screen by itself (Enter through the stand-in pad until the world draws; `AUTO_ENTER=xtest`: X11 key events to the window, as before) |
+| `VICTORY_RANGE_ALLOCATOR_FIX=0` | Leave the title's range allocator as it is. By default two load-time patches from upstream #466 fix a race in it that hangs long sessions until the title's watchdog ends them; each patch checks the bytes it changes first. Our four crashes of 2026-12-01 end at the same watchdog place, but that they came from this race is not proven |
 
 The NVIDIA settings are in [nvidia/README.md](nvidia/README.md#settings).
 

@@ -289,6 +289,19 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
+    // The title's 16-bit range allocator (upstream #466): +0xbc0380 under the
+    // allocator's lock, and 0xffff no free node in is_free_node (+0xad52e2).
+    // On by default; VICTORY_RANGE_ALLOCATOR_FIX=0 leaves the image as it is.
+    #[cfg(windows)]
+    if execute {
+        if std::env::var_os("VICTORY_RANGE_ALLOCATOR_FIX").is_some_and(|v| v == "0") {
+            tracing::info!("range allocator: left as it is (VICTORY_RANGE_ALLOCATOR_FIX=0)");
+        } else {
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
