@@ -441,6 +441,36 @@ Nsight on the same layer: the card's shader throughput mostly unused,
 ~13,600 small commands and ~1,500 barriers a frame, and 64-lane waves
 emulated on 32-lane ones; plus ray tracing's ~13 ms.
 
+### What holds the frame with ray tracing off, and what was tried (2026-12-04/05)
+
+Replays of the frame-rate table (README), RTX 4070, ray tracing off: the
+card is 98-99 % busy at 110-132 W of its 200 W, and the processor waits
+19-23 ms of a ~47 ms frame for it, so the frame is the card's. No thread of
+ours is near a whole core but one of the title's in the prison. Timed at the
+title's barriers (`VICTORY_PASS_STAMPS=1`, diagnostics build), the work
+between barriers takes 36-41 ms of a 44-53 ms frame in 520-610 passes, none
+of them over 5 ms; the title asks ~670 waits a frame for its shader work,
+and on NVIDIA each drains the card. Between submissions the card idles ~1 ms
+a frame (`VICTORY_CARD_SPANS=1`).
+
+Tried on NVIDIA, none of them a gain:
+
+- the title's barriers waiting only for the stages that worked since the
+  last wait, and a write after reads without the caches (from
+  cadyx/VIctory-xmem-cadyx): of ~640 waits a frame ~60 left out and ~410 for
+  fewer stages, 51.2 ms a frame without, 51.3 with (one replay, A/B phases);
+  a barrier drains the card whatever it names, and those left out had
+  nothing to drain;
+- wide loads (`VICTORY_SHADER_OPT=127`, a warm of its own): the same frame
+  rate on both replays (prison 20.5-21.5 against 20.1-21.6, open world
+  12-60 s 17.3-18.5 against 16.3-17.6); its pipelines took ~12 runs to
+  settle in NVIDIA's cache, the default's take ~2;
+- a thread that reads the card's memory all the time (from
+  dfmbrollins/victory-linux-nvidia, where it helped): 49.7 ms a frame
+  without, 51.3 with, and one processor core busy.
+
+What did give frames is the render scale (README: 0.5 gives 17-24 %).
+
 ## Stalls while the title streams
 
 Where the prologue moves from one scene to the next, the frame rate fell to
