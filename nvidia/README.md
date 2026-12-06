@@ -81,7 +81,7 @@ come), so 60 compute programs kept waves of 64, which the host refuses
 (`Required WaveSize range [64, 64]`): their dispatches were left out of every
 frame, ~25 a frame. Among them the shadow masks (hair's too: dark squares on
 heads), the reflections' tiles and denoising, the ray-traced sun shadows' tiles,
-tree culling, the face network (`compute_graph_ops`), water volumes, particles
+tree culling, the face network (65 programs), water volumes, particles
 and lens flares.
 
 Now, last of all, such a program has those branches taken by the whole wave,
@@ -99,7 +99,7 @@ as hung). `VICTORY_PAIR_MEET=0` turns it off (clear
 the shader cache then: it is not part of its key).
 
 Two of the programs that run now, the decal heaps' defragmenters
-(`CS_DefragHeap_ComputeRelocations`), took 15-21 ms of the card's time a
+(02384a60fda6f2d0 and 22338086ea4c5364), took 15-21 ms of the card's time a
 frame (`VICTORY_RT_STAMPS=1`, diagnostics build): the window scene of the
 prologue ran at 12.5 frames a second with them and at 16-17 without, where it
 ran before. They were left out on NVIDIA (`VICTORY_LEAVE_OUT`), as the other
@@ -110,7 +110,7 @@ give the console's result on the reference heaps and cost next to nothing
 default; `VICTORY_LEAVE_OUT=02384a60fda6f2d0,22338086ea4c5364` leaves them out. A program
 dispatched indirectly was not left out before (now it is): with the other
 fork's list (also heat haze and the water's tiled volumetrics), the water's
-`CS_TransmissionVolumetrics_Tiled_LocalLights` still ran, 2.6 ms a frame
+volumetrics for local lights (6f225b641c5b0708) still ran, 2.6 ms a frame
 indoors.
 
 Where the card's time goes, standing indoors in the open world
@@ -121,16 +121,16 @@ a pass is the work between two barriers, named by its first pipeline):
 
 | ms | count | pass (first pipeline) |
 |---:|---:|---|
-| 2.0 | 27 | `CS_BatchCullMeshlets_ParaboloidShadows` |
-| 1.5 | 12 | `CS_BatchCullMeshlets` |
-| 1.5 | 1 | `CS_GenerateShadowMasks_HairOnly` |
-| 1.3 | 1 | `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` |
-| 1.3 | 2 | `CS_Prop_BatchCull` |
-| 1.2 | 1 | `CS_FinalGather` |
-| 1.2 | 1 | tiled lighting (`VS_TiledLighting`) |
-| 0.9 | 17 | depth, skinned (`MS_VS_DepthSkin`) |
-| 0.8 | 3 | `CS_RaytraceVBuffer_RayBinning` |
-| 0.8 | 1 | `CS_GenerateMaterialMasks` |
+| 2.0 | 27 | meshlet culling, paraboloid shadows (764ca63daec9c616) |
+| 1.5 | 12 | meshlet culling (3b471c122be79b3e) |
+| 1.5 | 1 | shadow masks, hair (0a5ecfee6b79e13b) |
+| 1.3 | 1 | screen probes' temporal resolve, caustics (34fb51b8a0312e82 or 2bed88a03a2f5558) |
+| 1.3 | 2 | prop culling (17af15c4015cb4b6) |
+| 1.2 | 1 | final gather (one of 16 programs) |
+| 1.2 | 1 | tiled lighting (a vertex program, one of 6) |
+| 0.9 | 17 | depth, skinned (f0c7efd2aceb2aaa or ff953f5f3781ceda) |
+| 0.8 | 3 | ray binning of the traced visibility buffer (one of 4) |
+| 0.8 | 1 | material masks (f0c91b4d2578f5bf) |
 
 Stamps around every draw and dispatch instead (`VICTORY_RT_STAMPS=1
 VICTORY_DRAW_STAMPS=1`) make the card stop between them: 123 ms a frame in
@@ -209,8 +209,8 @@ became of it (RTX 4070, driver 615):
   embedded samplers' descriptions; `VICTORY_UM_PIPEDUMP`). Key by key over two
   runs: 838 of 838 compute pipelines without embedded samplers kept their
   key, those with one 341 of 362, with five or more none; and none of the 116
-  that took a second or more (the ray tracing material resolves,
-  `CS_RaytracingResolve` per material, 18-28 s each on NVIDIA, which is why the
+  that took a second or more (the ray tracing material resolves, 1004
+  programs, one per material, 18-28 s each on NVIDIA, which is why the
   street was slow and indoors not). The same was found on Windows with
   NVIDIA's D3D12 driver (the mandy project's `pipeline/places.rs`).
 

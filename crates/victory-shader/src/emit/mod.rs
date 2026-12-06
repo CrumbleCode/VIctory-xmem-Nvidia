@@ -376,7 +376,7 @@ pub struct UserData {
 /// translated once more with mask operations on numbers read as the
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
-/// already translated came out changed (`CS_RaytracingResolve`, ...).
+/// already translated came out changed (ray tracing material resolves, ...).
 /// A container for one stage of a 0x1c8 pipeline (P.4, `docs/royale/p4-1c8-format.md`): the
 /// signatures, then the stage's FSPX program of version 2 ([`crate::native::graphics_stages`]) as
 /// the `ACCC` part that [`translate`] reads, as 0x218's programs are carried.
@@ -744,7 +744,7 @@ pub(crate) fn emit(
         // Off unless asked for, for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
+        // (2561af9577c47289 and c06aa62112ffba4c). The 32-lane programs' form below, which
         // has no barrier, stays on.
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
