@@ -507,6 +507,8 @@ pub(crate) struct Range {
 }
 
 struct Chunk {
+    /// Held, not read: the chunk's ranges live as long as it.
+    #[allow(dead_code)]
     buffer: ID3D12Resource,
     gpu: u64,
     /// Where the CPU writes it (an upload buffer's), else 0.
@@ -1285,14 +1287,20 @@ pub(crate) fn encode(flags: u32, geometries: &[(Geometry, [Vec<u8>; 3])]) -> Vec
     out
 }
 
+// (Read back by the probe and the tests only.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) type Captured = (u32, Vec<(Geometry, [Vec<u8>; 3])>);
 
+// (Read back by the probe and the tests only.)
+#[cfg_attr(not(test), allow(dead_code))]
 fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Option<&'a [u8]> {
     let s = bytes.get(*at..at.checked_add(n)?)?;
     *at += n;
     Some(s)
 }
 
+// (Read back by the probe and the tests only.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn decode(bytes: &[u8]) -> Option<Captured> {
     let mut at = 0usize;
     let mut take = |n: usize| take(bytes, &mut at, n);

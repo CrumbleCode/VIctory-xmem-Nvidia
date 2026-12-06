@@ -130,6 +130,7 @@ pub(crate) fn unquantise(src: &[u8], vertices: u32, stride: u64) -> Option<Vec<f
 }
 
 /// The box the header lets positions take: (least, most) of x, y, z.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn header_box(src: &[u8]) -> Option<([f32; 3], [f32; 3])> {
     let (offset, mode, scale) = header(src)?;
     let most = [
