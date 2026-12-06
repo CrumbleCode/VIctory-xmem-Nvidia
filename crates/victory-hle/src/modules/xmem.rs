@@ -189,6 +189,9 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    if !at.is_null() && reserved {
+        victory_gpu::title_placeholder_reserved(at as usize, size);
+    }
     if !at.is_null() && spanned {
         victory_gpu::um::span(at as usize, size);
         if reserved {
