@@ -263,8 +263,7 @@ pub(crate) fn port<'a>(
     let list = get();
     let tile = super::tiles::scope(list, label);
     let pair = if timed { start(list) } else { None };
-    (pair.is_some() || tile.is_some())
-        .then(|| Scope(pair.map(|pair| (list, pair, label, 1)), tile))
+    (pair.is_some() || tile.is_some()).then(|| Scope(pair.map(|pair| (list, pair, label, 1)), tile))
 }
 
 pub(crate) fn sample<'a>(
@@ -407,7 +406,15 @@ pub(crate) fn line(frames: f64) {
     );
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
-    for (pso, (kind, n, t)) in top.into_iter().take(20) {
+    // `VICTORY_STAMPS_TOP=<n>`: the n pipelines that cost most (20 if unset).
+    static TOP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let most = *TOP.get_or_init(|| {
+        std::env::var("VICTORY_STAMPS_TOP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20)
+    });
+    for (pso, (kind, n, t)) in top.into_iter().take(most) {
         let name = sums.names.get(&pso).map_or("?", String::as_str);
         tracing::info!(
             "renderer port RT: dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",
