@@ -116,9 +116,6 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
-        // Whether listed walks are host ray queries (`VICTORY_HOST_RT_SITES=1`).
-        bytes.extend_from_slice(b"host ray queries=");
-        bytes.push(u8::from(victory_shader::emit::sites::on()));
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
@@ -218,6 +215,10 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     }
     if victory_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::sick::revision(), build);
+    }
+    // (Host ray queries, `VICTORY_HOST_RT_SITES=1`: the programs listed alone.)
+    if victory_shader::emit::sites::applies_to(container) {
+        key = blake3::derive_key(victory_shader::emit::sites::REVISION, &key);
     }
     // (programs named to be translated again: `victory_shader::emit::switches`)
     if let Some(tag) = victory_shader::emit::switches::retranslate_tag(container) {

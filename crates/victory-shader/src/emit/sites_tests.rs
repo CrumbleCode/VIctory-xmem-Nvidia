@@ -46,3 +46,18 @@ fn the_two_shadow_walks_become_queries_against_two_structures() {
         .expect("DXIL validation failed");
 }
 
+
+/// The setting changes the cache key of the programs listed alone: f607
+/// applies with sites on and not without, another program never.
+#[test]
+#[ignore = "needs the title's containers: VICTORY_HOST_RT_CONTAINERS=<dir>"]
+fn only_the_listed_programs_key_on_the_setting() {
+    let Some(c) = container("f607780aa8e502d0") else {
+        eprintln!("no container: skipped");
+        return;
+    };
+    assert!(!sites::applies_to(&c));
+    assert!(sites::with_sites(|| sites::applies_to(&c)));
+    let other = b"not a listed program".to_vec();
+    assert!(!sites::with_sites(|| sites::applies_to(&other)));
+}

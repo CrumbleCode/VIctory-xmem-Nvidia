@@ -46,13 +46,27 @@ const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
 
 /// Whether listed walks become host ray queries: `VICTORY_HOST_RT_SITES=1`
 /// with `VICTORY_HOST_RT=1` (the host's structures built). Part of the
-/// translation: the shader cache keys on it.
+/// translation of the programs listed: the shader cache keys those on it
+/// ([`applies_to`]).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let one = |name| crate::envs::var_os(name).is_some_and(|v| v == "1");
     FORCED.with(std::cell::Cell::get)
         || *ON.get_or_init(|| one("VICTORY_HOST_RT") && one("VICTORY_HOST_RT_SITES"))
 }
+
+/// Whether `container`'s translation is one with host ray queries: the
+/// setting is on and the program is listed. Only those programs' cache keys
+/// change with the setting, so turning it on translates them alone again.
+pub fn applies_to(container: &[u8]) -> bool {
+    on() && {
+        let name = super::switches::hash_of(container);
+        u64::from_str_radix(&name, 16).is_ok_and(|hash| TABLE.iter().any(|e| e.hash == hash))
+    }
+}
+
+/// The cache key's revision of a program with host ray queries.
+pub const REVISION: &str = "victory host ray query sites 1";
 
 thread_local! {
     /// Sites substituted whatever the setting ([`with_sites`]).
