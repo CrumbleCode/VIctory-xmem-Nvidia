@@ -45,3 +45,4 @@ fn the_two_shadow_walks_become_queries_against_two_structures() {
         .validate(&mut q.dxil)
         .expect("DXIL validation failed");
 }
+

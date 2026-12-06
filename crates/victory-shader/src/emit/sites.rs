@@ -816,3 +816,67 @@ fn loops_kept(native: &NativeProgram, p: &Program, q: &Program) -> bool {
 pub(crate) fn note(name: &str, what: &str) {
     eprintln!("HOST-RT {name}: {what}");
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// The listed program as decoded, from its container
+    /// (`VICTORY_HOST_RT_CONTAINERS=<dir>`, not in the repository).
+    fn listed() -> Option<Program> {
+        let dir = crate::envs::var_os("VICTORY_HOST_RT_CONTAINERS")?;
+        let c = std::fs::read(std::path::Path::new(&dir).join("f607780aa8e502d0.cdxil")).ok()?;
+        let c = crate::dxbc::Container::parse(&c).ok()?;
+        let dxil = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC))?;
+        let native = crate::native_programs(dxil.data)
+            .ok()?
+            .into_iter()
+            .find(|p| p.stage == crate::native::HwStage::Cs)?;
+        crate::spill::build(&native).ok()
+    }
+
+    /// The table's entry with its first site changed by `f`.
+    fn changed(f: impl FnOnce(&mut Site)) -> Entry {
+        let s = &TABLE[0].sites[0];
+        let mut site = Site {
+            entry: s.entry,
+            exit: s.exit,
+            test: s.test,
+            ray: s.ray,
+            view: s.view,
+            roots: s.roots,
+            flags: s.flags,
+            mask: s.mask,
+            tmin: s.tmin,
+            outputs: s.outputs,
+        };
+        f(&mut site);
+        let sites: &'static [Site] = Box::leak(Box::new([site]));
+        Entry {
+            hash: TABLE[0].hash,
+            sites,
+        }
+    }
+
+    /// The checks pass on the program as listed, and refuse it where the
+    /// table says something else of it.
+    #[test]
+    #[ignore = "needs the title's containers: VICTORY_HOST_RT_CONTAINERS=<dir>"]
+    fn a_table_that_does_not_match_the_code_is_refused() {
+        let Some(p) = listed() else {
+            eprintln!("no container: skipped");
+            return;
+        };
+        assert!(check_all(&TABLE[0], &p).is_ok());
+        let refused = |f: fn(&mut Site), what: &str| {
+            let why = check_all(&changed(f), &p).expect_err(what);
+            assert!(why.contains(what), "{why}");
+        };
+        refused(|s| s.ray.swap(1, 4), "ray");
+        refused(|s| s.test += 8, "node tests");
+        refused(|s| s.exit = 0xb28, "exit");
+        refused(|s| s.view += 4, "view");
+        // (the far walk's own E, taken as the near walk's: its X is another)
+        refused(|s| s.entry = 0xc30, "exit");
+    }
+}
