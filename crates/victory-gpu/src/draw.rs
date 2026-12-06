@@ -1380,6 +1380,13 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // Not read: it names the structure view whose host top level is
+        // bound at `t<SLOT_RTAS + k>` (the root views below).
+        if kind.wrapping_sub(victory_shader::emit::USER_RTAS)
+            < u32::from(victory_shader::emit::RTAS_VIEWS)
+        {
+            return 0;
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -1970,6 +1977,40 @@ impl State {
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
                                 }
+                            }
+                        }
+                        continue;
+                    }
+                    if srv && victory_shader::emit::is_rtas_slot(slot) {
+                        // Ours: the host's top level of the structure view
+                        // the shader's queries trace, the view the user-data
+                        // dword of kind USER_RTAS + k names; without one an
+                        // empty top level, and without that the dispatch is
+                        // left out.
+                        let kind = victory_shader::emit::USER_RTAS
+                            + u32::from(slot - victory_shader::emit::SLOT_RTAS);
+                        let title = t
+                            .host
+                            .user_data
+                            .iter()
+                            .find(|u| u.root == RootType::Other(kind))
+                            .map(|u| self.view_address(compute, u.slot, u.dword))
+                            .filter(|&a| a != 0);
+                        let Some(gpu) = title
+                            .and_then(crate::host_rt::top_at)
+                            .or_else(crate::host_rt::empty_top)
+                        else {
+                            once!("a shader traces a structure the host has none for");
+                            return false;
+                        };
+                        // SAFETY: an open list; host top levels go through
+                        // `host::retire`, so they outlive the submissions
+                        // that may name them.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
                             }
                         }
                         continue;

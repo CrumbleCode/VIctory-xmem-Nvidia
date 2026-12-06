@@ -1053,6 +1053,81 @@ fn build_tops(list: usize, device: &ID3D12Device5, tops: Vec<(u64, u64)>, gone: 
     }
 }
 
+/// The host address of the host's top level standing for the title's built
+/// at `title` (the address a structure view of the title's names).
+pub(crate) fn top_at(title: u64) -> Option<u64> {
+    let guard = lock();
+    let h = guard.as_ref()?;
+    let range = *h.tops.get(&title)?;
+    Some(h.dests.gpu(range)).filter(|&a| a != 0)
+}
+
+/// The host address of a top level of no instances, built once on a queue
+/// of its own and waited for: what a query traces where the host has no
+/// top level for the title's view (a query against an address that holds
+/// none is undefined).
+pub(crate) fn empty_top() -> Option<u64> {
+    static EMPTY: Mutex<Option<Option<(ID3D12Resource, u64)>>> = Mutex::new(None);
+    let mut empty = EMPTY.lock().unwrap_or_else(|e| e.into_inner());
+    if empty.is_none() {
+        let made = crate::rt_report::device().and_then(|d| build_empty(&d));
+        if made.is_none() {
+            tracing::warn!("host ray tracing: no empty top level; queries without one are left out");
+        }
+        *empty = Some(made);
+    }
+    empty.as_ref()?.as_ref().map(|e| e.1)
+}
+
+fn build_empty(device: &ID3D12Device5) -> Option<(ID3D12Resource, u64)> {
+    let [result, scratch] = top_sizes(device, 0, 0);
+    let base: ID3D12Device = device.cast().ok()?;
+    let dest = buffer(
+        &base,
+        result.max(256),
+        false,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+    )?;
+    let scratch = buffer(
+        &base,
+        scratch.max(256),
+        false,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    )?;
+    // SAFETY: D3D12 calls with descriptions that outlive them; the scratch
+    // lives until the fence says the build is done.
+    unsafe {
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .ok()?;
+        let alloc: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .ok()?;
+        let list: ID3D12GraphicsCommandList4 = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+            .ok()?;
+        let at = dest.GetGPUVirtualAddress();
+        record_top(&list, 0, 0, 0, at, scratch.GetGPUVirtualAddress());
+        list.Close().ok()?;
+        queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        queue.Signal(&fence, 1).ok()?;
+        let started = std::time::Instant::now();
+        while fence.GetCompletedValue() < 1 {
+            if device.GetDeviceRemovedReason().is_err() || started.elapsed().as_secs() >= 5 {
+                // (the scratch then stays: the GPU may still use it)
+                std::mem::forget(scratch);
+                return None;
+            }
+            std::thread::yield_now();
+        }
+        Some((dest, at))
+    }
+}
+
 /// Every 10 s: what the host built, what it left out and why, and its
 /// memory.
 fn report() {
@@ -1514,6 +1589,35 @@ mod tests {
     /// afterwards. The decoded ones are looked at: indices against the
     /// vertices and the packed header's triangle count, positions against
     /// the box their header allows.
+    /// On the GPU: a top level of none is built, and the host's top level
+    /// of a title's address is found by that address and no other.
+    #[test]
+    #[ignore = "needs the PC's GPU"]
+    fn top_levels_are_found_by_the_titles_address_or_are_empty() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let (_empty, at) = build_empty(&device.cast().unwrap()).expect("an empty top level");
+        assert_ne!(at, 0);
+        assert_eq!(at % 256, 0, "structures begin on 256 bytes");
+        let title = 0x7_1234_5600;
+        let gpu = {
+            let mut guard = lock();
+            let h = host_of(&mut guard);
+            let (range, gpu) = h.dests.take(&device, 4096).unwrap();
+            h.tops.insert(title, range);
+            gpu
+        };
+        assert_eq!(top_at(title), Some(gpu));
+        assert_eq!(top_at(title + 0x100), None);
+        let mut guard = lock();
+        let h = guard.as_mut().unwrap();
+        let range = h.tops.remove(&title).unwrap();
+        h.dests.give(range);
+    }
+
     #[test]
     #[ignore = "needs the PC's GPU and a capture: VICTORY_HOST_RT_PROBE=<dir>"]
     fn probe_builds_captured_bottom_levels() {

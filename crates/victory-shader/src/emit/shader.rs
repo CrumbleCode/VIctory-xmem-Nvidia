@@ -24,8 +24,7 @@ pub const RTAS_VIEWS: u8 = 4;
 /// root parameter and dword name the table slot of the title's structure
 /// view whose host structure is bound at `t<SLOT_RTAS + k>`.
 /// Above every other kind and the high halves some take (`+ 1`):
-/// 0x100..=0x109 are taken. (Asked for by the substituted sites, next.)
-#[allow(dead_code)]
+/// 0x100..=0x109 are taken.
 pub const USER_RTAS: u32 = 0x110;
 
 /// Whether root SRV `slot` is a host ray-tracing structure.
