@@ -482,6 +482,8 @@ impl Shader {
 
     /// The handle of the host ray-tracing structure `t<slot>` in
     /// [`ROOT_CBV_SPACE`] ([`SLOT_RTAS`]), made in the entry block.
+    // (Used by the tests until the trace sites ask for it.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn rtas_handle(&mut self, slot: u8) -> V {
         debug_assert!(is_rtas_slot(slot));
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
@@ -513,6 +515,8 @@ impl Shader {
     /// `AllocateRayQuery`, `TraceRayInline`, `Proceed` until it is done,
     /// then whether it committed a triangle and the committed t (0 where it
     /// did not). Returns the block it ends in, the hit and the t.
+    // (Used by the tests until the trace sites ask for it.)
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ray_query_opaque(
         &mut self,
