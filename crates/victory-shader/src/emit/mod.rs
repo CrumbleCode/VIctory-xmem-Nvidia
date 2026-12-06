@@ -98,6 +98,9 @@ mod own_bits;
 mod permlane_tests;
 #[cfg(all(test, windows))]
 mod rayquery_tests;
+pub mod sites;
+#[cfg(all(test, windows))]
+mod sites_tests;
 #[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
@@ -524,13 +527,32 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         return Ok(shader);
     }
     let p = crate::spill::build(&native)?;
+    // Host ray queries in place of listed walks ([`sites`]); as before if
+    // that form does not translate.
+    if let Some(q) = sites::substituted(c.bytes, &native, &p) {
+        match translate_built(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => sites::note(
+                &switches::hash_of(c.bytes),
+                &format!("translated with its walks: {e}"),
+            ),
+        }
+    }
+    translate_built(&c, &native, &p)
+}
+
+fn translate_built(
+    c: &Container,
+    native: &NativeProgram,
+    p: &crate::ir::Program,
+) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = structure::structure(p);
+    let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, p, &st, &io, &res)
 }
 
 /// The compute programs run as two console lanes a thread ([`two_lanes_a_thread`]), by the

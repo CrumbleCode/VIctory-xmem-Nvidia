@@ -116,6 +116,9 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // Whether listed walks are host ray queries (`VICTORY_HOST_RT_SITES=1`).
+        bytes.extend_from_slice(b"host ray queries=");
+        bytes.push(u8::from(victory_shader::emit::sites::on()));
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

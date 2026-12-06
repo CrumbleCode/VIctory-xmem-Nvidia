@@ -28,6 +28,10 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+/// The host ray queries of listed walks (`sites`).
+#[path = "query.rs"]
+mod query;
+
 type Why = &'static str;
 
 /// Enable guarded DPP pixel quad reads with `1`, or those reads plus pixel
@@ -8109,6 +8113,11 @@ impl<'a> Lower<'a> {
             && super::builder_fences();
         if ordered {
             self.memory_fence();
+        }
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self
+                .site_query(inst, b, i, s)
+                .map_err(|why| unsupported(offset, why));
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
