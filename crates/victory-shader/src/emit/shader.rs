@@ -22,10 +22,11 @@ pub const SLOT_RTAS: u8 = 248;
 pub const RTAS_VIEWS: u8 = 4;
 /// User data of kind `USER_RTAS + k` (the shader does not read it): its
 /// root parameter and dword name the table slot of the title's structure
-/// view whose host structure is bound at `t<SLOT_RTAS + k>`. (Asked for by
-/// the substituted sites, next.)
+/// view whose host structure is bound at `t<SLOT_RTAS + k>`.
+/// Above every other kind and the high halves some take (`+ 1`):
+/// 0x100..=0x109 are taken. (Asked for by the substituted sites, next.)
 #[allow(dead_code)]
-pub const USER_RTAS: u32 = 0x105;
+pub const USER_RTAS: u32 = 0x110;
 
 /// Whether root SRV `slot` is a host ray-tracing structure.
 pub fn is_rtas_slot(slot: u8) -> bool {

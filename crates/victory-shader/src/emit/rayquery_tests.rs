@@ -345,3 +345,25 @@ fn the_query_hits_misses_and_masks_on_hardware() {
     assert!((ts[0] - 12.0).abs() < 1e-4, "t {}", ts[0]);
     assert_eq!(&ts[1..], &[0.0, 0.0]);
 }
+
+/// The kinds of user data that name structure views are no other kind's,
+/// nor the high half (`+ 1`) of a 64-bit one's.
+#[test]
+fn structure_kinds_are_their_own() {
+    use super::shader::*;
+    let taken = [
+        USER_MEMORY_BASE,
+        USER_VIEW_ADDRESS,
+        USER_VIEW_ADDRESS + 1,
+        USER_VIEW_BIAS,
+        USER_ROOT_ADDRESS,
+        USER_ROOT_ADDRESS + 1,
+        USER_DISPATCH_THREADS_X,
+        USER_RECORDS,
+        USER_VIEW_HEAP_START,
+        USER_SAMPLER_HEAP_START,
+    ];
+    for k in 0..u32::from(super::shader::RTAS_VIEWS) {
+        assert!(!taken.contains(&(USER_RTAS + k)), "{:#x}", USER_RTAS + k);
+    }
+}
