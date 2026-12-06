@@ -267,6 +267,13 @@ through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
 [PastiiJay](https://github.com/PastiiJay/klbf-lab), Geckomacabre,
 cxy0072019-sketch and gassy.
 
+## Contributing
+
+Problem reports need `./run.sh doctor` and the play log; how to report and
+send changes: [CONTRIBUTING.md](CONTRIBUTING.md). Rules for agents (and
+people) changing the code: [AGENTS.md](AGENTS.md). Work in progress: the
+[open issues](https://github.com/CrumbleCode/VIctory-xmem-Nvidia/issues).
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
