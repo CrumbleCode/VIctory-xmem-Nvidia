@@ -303,7 +303,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
-            let secs = crate::host::ALLOCATOR_TRIM;
+            let secs = crate::host::allocator_trim();
             let n = idle
                 .0
                 .iter()
