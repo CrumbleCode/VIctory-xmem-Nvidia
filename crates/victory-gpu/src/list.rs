@@ -2451,6 +2451,15 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
+/// Work of ours at a place in a title list (`crate::streamline`).
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    crate::external::record(this, |rec| work(rec.host())).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

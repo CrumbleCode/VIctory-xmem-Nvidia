@@ -57,7 +57,40 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // DLSS and frame generation: Streamline is loaded before the title's GPU
+    // and before the import registry, so the FidelityFX path can be taken
+    // over. Fail soft: without it the title's own path runs.
+    let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    asked.series_s = matches!(console, Console::SeriesS);
+    let available = victory_hle::streamline::init(&asked);
+    if asked.any() {
+        println!(
+            "upscaling      DLSS {}, frame generation {}",
+            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
+            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" }
+        );
+    }
+    if available.dlss || available.framegen {
+        // The title's FidelityFX path is the hook DLSS takes over.
+        // SAFETY: no title code has run yet.
+        unsafe { std::env::set_var("VICTORY_UPSCALER", "7") };
+    }
     let fsr = fsr_4k::FsrPreset::requested()?;
+    // The PC FidelityFX provider is what makes the title's FidelityFX loader
+    // ours (and therefore DLSS's). Without a folder the title's own loader
+    // remains; the run still starts, just without DLSS.
+    if (available.dlss || available.framegen) && fsr.is_none() {
+        let dir = std::env::var("VICTORY_FIDELITYFX_DIR").ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| cfg.fidelityfx_dir.clone());
+        if let Some(dir) = dir {
+            if let Err(why) = victory_hle::modules::fidelityfx::use_host_dir(&dir) {
+                println!("upscaling      FidelityFX provider unavailable: {why} (the title's own loader stays for the fallback; DLSS, asked for this run, takes the title's upscale dispatch)");
+            }
+        } else {
+            println!("upscaling      set VICTORY_FIDELITYFX_DIR to an AMD FidelityFX 4.1 folder for DLSS to take the title's path");
+        }
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -212,7 +245,10 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // DLSS's hook is the FidelityFX loader's exports: bind the executable's
+    // imports through it (title DLLs keep their own).
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
     #[cfg(windows)]
     if execute {
         victory_hle::require_unified_memory();

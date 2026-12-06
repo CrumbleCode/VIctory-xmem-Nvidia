@@ -99,6 +99,10 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+pub mod streamline;
+#[cfg(windows)]
+mod upscale_fallback;
 pub(crate) mod signature;
 mod switch;
 #[cfg(windows)]

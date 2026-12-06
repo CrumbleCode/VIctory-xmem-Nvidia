@@ -85,6 +85,13 @@ if [ "${VICTORY_UM_LAYER_DISABLE:-0}" = 1 ] && [ -n "${VK_INSTANCE_LAYERS:-}" ];
   VK_INSTANCE_LAYERS=$(echo "$VK_INSTANCE_LAYERS" | tr ':' '\n' | grep -v '^VK_LAYER_VICTORY_unified_memory$' | paste -sd:)
   if [ -n "$VK_INSTANCE_LAYERS" ]; then export VK_INSTANCE_LAYERS; else unset VK_INSTANCE_LAYERS; fi
 fi
+# Streamline frame generation needs the line of submissions, so THIN is on
+# only when frame generation is asked for; nothing else on NVIDIA changes.
+# A user can still pass VICTORY_THIN=0 or 1 explicitly. ($gpu: the loop above
+# unset every VICTORY_ variable, VICTORY_GPU too, so it is tested here.)
+if [ "$gpu" = nvidia ] && [ "${VICTORY_FRAMEGEN:-}" = 1 ] && [ -z "${VICTORY_THIN:-}" ]; then
+  export VICTORY_THIN=1
+fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi

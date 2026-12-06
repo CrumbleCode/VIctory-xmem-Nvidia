@@ -18,12 +18,25 @@ pub fn host_device() -> Option<ID3D12Device> {
 pub struct Recording<'a>(&'a crate::host::HostList);
 
 impl Recording<'_> {
+    /// The host list behind the title list.
+    pub fn host(&self) -> &crate::host::HostList {
+        self.0
+    }
+
     /// Move a title texture to the state the provider will see. The list
     /// holds the backing resource through submission.
     pub fn texture(&self, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
         let texture = crate::resource::host_resource(resource)?.clone();
         crate::list::ensure_state(self.0, resource, state);
         let state = crate::host::legal_state(&texture, state);
+        Some((texture, state))
+    }
+
+    /// A title texture's host copy in the state `wanted`, ready to be read or written.
+    pub fn host_texture(&self, resource: This, wanted: u32) -> Option<(ID3D12Resource, u32)> {
+        let texture = crate::resource::host_resource(resource)?.clone();
+        crate::list::ensure_state(self.0, resource, wanted);
+        let state = crate::host::legal_state(&texture, wanted);
         Some((texture, state))
     }
 
@@ -54,6 +67,20 @@ pub fn output_written(resource: This) {
 pub fn finish_submitted() {
     crate::queue::before_sync();
     crate::host::settle_for_fence();
+}
+
+/// Prepare a title texture for an external provider on `host`.
+pub fn prepare_input(host: &crate::host::HostList, resource: This) -> Option<()> {
+    Recording(host).prepare_input(resource)
+}
+
+/// A title texture's host copy in the wanted state, on `host`.
+pub fn host_texture(
+    host: &crate::host::HostList,
+    resource: This,
+    wanted: u32,
+) -> Option<(ID3D12Resource, u32)> {
+    Recording(host).host_texture(resource, wanted)
 }
 
 /// Runs `f` with the host list behind the title list `list` (open for
